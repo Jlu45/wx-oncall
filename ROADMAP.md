@@ -43,10 +43,11 @@
 
 ### 后续可做(未排期)
 - [ ] 按联系人/群的分级规则 DSL(当前用 focus/at/ignore + group_policy 已够用)
-- [ ] GitHub Actions 跑 lint + unittest
+- [x] GitHub Actions 跑编译检查 + unittest
 - [ ] CHANGELOG / 正式 Release tag
 - [ ] 通知兜底通道再扩展(Bark/ntfy/企业微信机器人)——需用户选定且注意后台保活
 
 ## 合规与风险
 - 保持"只读 + 模拟人工"边界;任何自动回复/发消息功能应作为独立可选模块并明示风险。
 - 不做数据库解密、密钥提取、进程 hook(腾讯 2026-01 DMCA 的主要打击面)。
+
