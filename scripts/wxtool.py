@@ -203,7 +203,7 @@ def c_restore(a):
     out(restored=True)
 
 def c_sweep(a):
-    """自动滑遍整个会话列表并逐屏截图(纯视觉, 不用 OCR):
+    """自动滑遍整个会话列表并逐屏截图(纯视觉):
     先滚到顶 -> 每屏存一张 list 截图 -> 向下滚 -> 到底停 -> 滚回顶。
     返回 shots 路径列表, 由 agent 用读图能力逐张识别有哪些会话/红点/@。"""
     h = need_window(); s = guard_interact(force=a.force)
@@ -227,7 +227,7 @@ def c_sweep(a):
     for _ in range(15): wheel("up"); time.sleep(0.1)   # 看完滚回顶部
     commit(s); removed, left = cleanup_shots()
     out(ok=True, state="SWEEP", shots=shots, pages=len(shots), removed_old=removed, shots_left=left,
-        tip="agent 逐张读图(视觉), 不要用 OCR; 列表已回到顶部")
+        tip="agent 逐张读图(视觉); 列表已回到顶部")
 
 def c_scroll(a):
     h = need_window(); s = guard_interact()
