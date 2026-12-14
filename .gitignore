@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+shots/
+watch_state.json
+watch_config.json
+wxtool_state.json
+browser_profile/
