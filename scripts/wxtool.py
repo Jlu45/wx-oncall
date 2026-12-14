@@ -1,13 +1,18 @@
 ﻿# -*- coding: utf-8 -*-
-"""wxtool: 给通用 agent(Codex 等)用的 Windows 微信"眼和手"命令行工具。
-agent 自己看截图、自己判断；本工具只负责: 截图、廉价变化检测、受限的滚动/点击、响铃、限流。
-所有坐标均为【微信窗口内相对坐标】(与 shot 输出的截图像素一致)。
+"""wxtool: 给 Codex / Claude Code(CC) 等通用 agent 用的 Windows 微信"眼和手"命令行工具。
+
+agent 自己看截图、自己判断；本工具只负责:
+  截图、廉价变化检测、受限的滚动/点击、限流、状态文件原子读写、自检。
+
 安全护栏: 永不输入文字/按键; 点击只允许会话列表区和左侧栏; 有间隔/每日上限/用户空闲检查。
+所有坐标均为【微信窗口内相对坐标】(与 shot 输出的截图像素一致)。
 """
 import argparse, ctypes, ctypes.wintypes as wt, datetime, hashlib, json, os, random, sys, threading, time
 import win32gui, win32ui, win32con, winsound
 from PIL import Image
 import numpy as np
+
+VERSION = "1.1.0"
 
 # 关键：声明 DPI aware，否则 PrintWindow 按 150% 缩放截窗口，导致右侧内容被截断、坐标错位
 try: ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -18,17 +23,50 @@ except Exception:
 D = os.path.dirname(os.path.abspath(__file__))
 SHOTS = os.path.join(D, "shots"); os.makedirs(SHOTS, exist_ok=True)
 STATE = os.path.join(D, "wxtool_state.json")
+WATCH_STATE = os.path.join(D, "watch_state.json")
+WATCH_CFG = os.path.join(D, "watch_config.json")
 CFG = dict(daily_cap=60, min_gap_s=15, idle_required_s=45,
-           list_box=(84, 90, 385, None),      # x0,y0,x1,y1(None=窗口底), 会话列表
-           sidebar_box=(0, 90, 84, None))     # 左侧图标栏
-CFG.update(json.load(open(os.path.join(D, "wxtool_config.json"), encoding="utf-8")) if os.path.exists(os.path.join(D, "wxtool_config.json")) else {})
+           list_box=(84, 90, 385, None),      # x0,y0,x1,y1(None=窗口底), 会话列表(默认值, 可用 calibrate 校准)
+           sidebar_box=(0, 90, 84, None),     # 左侧图标栏
+           red_ratio=1.55, red_min=110,       # 红点检测: R > G*ratio 且 R > B*ratio 且 R > min (自适应明暗主题)
+           shots_keep=40, shots_max_age_h=24) # 截图保留: 最近 N 张 且 不超过 24h (隐私/磁盘)
+CFG_PATH = os.path.join(D, "wxtool_config.json")
+if os.path.exists(CFG_PATH):
+    try: CFG.update(json.load(open(CFG_PATH, encoding="utf-8")))
+    except Exception: pass
 user32 = ctypes.windll.user32
 
-def out(**k): print(json.dumps(k, ensure_ascii=False)); sys.exit(0 if k.get("ok", True) else 1)
-def load():
-    try: return json.load(open(STATE, encoding="utf-8"))
+# ---------------- 基础工具 ----------------
+def out(**k):
+    print(json.dumps(k, ensure_ascii=False)); sys.exit(0 if k.get("ok", True) else 1)
+
+def atomic_dump(path, obj, indent=2):
+    """写临时文件 -> fsync -> os.replace, 避免崩溃留下半个 JSON。"""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=indent)
+        f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+def load(path=STATE):
+    try: return json.load(open(path, encoding="utf-8"))
     except Exception: return {}
-def save(s): json.dump(s, open(STATE, "w", encoding="utf-8"), ensure_ascii=False)
+
+def save(s, path=STATE):
+    atomic_dump(path, s, indent=None)
+
+# watch_state / watch_config 的原子读写(agent 优先用 state/config 命令改, 不要直接 Write)
+def load_watch():
+    try: return json.load(open(WATCH_STATE, encoding="utf-8"))
+    except Exception: return {}
+
+def save_watch(s): atomic_dump(WATCH_STATE, s)
+
+def load_watch_cfg():
+    try: return json.load(open(WATCH_CFG, encoding="utf-8"))
+    except Exception: return dict(focus_people=[], focus_groups=[], ignore_groups=[], at_groups=[], group_policy="at_only", notes="")
+
+def save_watch_cfg(c): atomic_dump(WATCH_CFG, c)
 
 def find_hwnd():
     """只认微信主窗口(Qt 类, 标题'微信'); 排除内置浏览器窗口(Chrome_WidgetWin_0)"""
@@ -62,10 +100,16 @@ def idle_seconds():
     return (ctypes.windll.kernel32.GetTickCount() - li.t) / 1000.0
 
 def badges(img):
-    """检测会话列表里的红点(未读角标)与红色小圆, 返回各红点中心 y(窗口相对)"""
+    """检测会话列表里的红点(未读角标)与红色小圆, 返回各红点中心 y(窗口相对)。
+
+    用相对红通道差值而非固定 RGB 阈值, 同时适配浅色/深色主题:
+        R > G*red_ratio 且 R > B*red_ratio 且 R > red_min
+    """
     x0, y0, x1, y1 = box(img, "list")
-    a = np.array(img.crop((x0, y0, x1, y1))).astype(int)
-    red = (a[..., 0] > 220) & (a[..., 1] < 110) & (a[..., 2] < 110)
+    if img.width <= x0 + 12 or img.height <= y0 + 12: return []   # 窗口过小/最小化, 不做检测
+    a = np.array(img.crop((x0, y0, x1, y1))).astype(np.int16)
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    red = (r > g * CFG["red_ratio"]) & (r > b * CFG["red_ratio"]) & (r > CFG["red_min"])
     ys, xs = np.nonzero(red)
     if len(ys) < 12: return []
     ys_sorted = np.sort(np.unique(ys)); groups, cur = [], [ys_sorted[0]]
@@ -74,10 +118,25 @@ def badges(img):
         cur.append(y)
     groups.append(cur)
     res = []
-    for g in groups:
-        m = (ys >= g[0]) & (ys <= g[-1])
-        if 30 <= m.sum() <= 800: res.append(dict(x=int(xs[m].mean()) + x0, y=int((g[0] + g[-1]) / 2) + y0, px=int(m.sum())))
+    for gg in groups:
+        m = (ys >= gg[0]) & (ys <= gg[-1])
+        if 30 <= m.sum() <= 800: res.append(dict(x=int(xs[m].mean()) + x0, y=int((gg[0] + gg[-1]) / 2) + y0, px=int(m.sum())))
     return res
+
+def cleanup_shots():
+    """清理截图: 删掉超过 shots_max_age_h 小时的, 以及按修改时间排序超出 shots_keep 张的。返回 (删除数, 剩余数)。"""
+    now = time.time(); max_age = CFG["shots_keep"] and CFG["shots_max_age_h"] * 3600
+    files = []
+    for name in os.listdir(SHOTS):
+        p = os.path.join(SHOTS, name)
+        if os.path.isfile(p) and name.lower().endswith(".png"): files.append((os.path.getmtime(p), p))
+    files.sort(reverse=True)
+    removed = 0
+    for i, (mt, p) in enumerate(files):
+        if i >= CFG["shots_keep"] or now - mt > max_age:
+            try: os.remove(p); removed += 1
+            except Exception: pass
+    return removed, len(files) - removed
 
 # ---------------- 限流/护栏 ----------------
 def guard_interact(force=False):
@@ -115,11 +174,15 @@ def move_human(x, y):
 # ---------------- 命令 ----------------
 def c_shot(a):
     h = need_window(); img = grab(h)
-    if a.region != "full": img = img.crop(box(img, a.region)) if a.region in ("list",) else img
-    if a.region == "chat": img = img.crop((385, 0, img.width, img.height))
+    if a.region == "list": img = img.crop(box(img, "list"))
+    elif a.region == "chat": img = img.crop((CFG["list_box"][2], 0, img.width, img.height))
     p = os.path.join(SHOTS, f"{datetime.datetime.now():%H%M%S}_{a.region}.png"); img.save(p)
-    for f in sorted(os.listdir(SHOTS))[:-40]: os.remove(os.path.join(SHOTS, f))   # 只保留最近40张
-    out(path=p, size=img.size, window_rect=win32gui.GetWindowRect(h), note="坐标为窗口相对; list/chat 裁剪图的坐标需加上裁剪偏移(list:+84,+90; chat:+385,+0)")
+    removed, left = cleanup_shots()
+    dx, dy = 0, 0
+    if a.region == "list": dx, dy = CFG["list_box"][0], CFG["list_box"][1]
+    elif a.region == "chat": dx = CFG["list_box"][2]
+    out(path=p, size=img.size, window_rect=win32gui.GetWindowRect(h), removed_old=removed, shots_left=left,
+        offset=[dx, dy], note="坐标为窗口相对; 裁剪图点击需加 offset")
 
 def c_check(a):
     """廉价变化检测: 不需要 agent 看图。list 区域哈希 + 红点。"""
@@ -162,8 +225,8 @@ def c_sweep(a):
         for _ in range(a.step): wheel("down"); time.sleep(0.1)
         time.sleep(0.3)
     for _ in range(15): wheel("up"); time.sleep(0.1)   # 看完滚回顶部
-    commit(s)
-    out(ok=True, state="SWEEP", shots=shots, pages=len(shots),
+    commit(s); removed, left = cleanup_shots()
+    out(ok=True, state="SWEEP", shots=shots, pages=len(shots), removed_old=removed, shots_left=left,
         tip="agent 逐张读图(视觉), 不要用 OCR; 列表已回到顶部")
 
 def c_scroll(a):
@@ -177,7 +240,7 @@ def c_scroll(a):
 def c_click(a):
     h = need_window(); img = grab(h)
     if not (in_box(a.x, a.y, box(img, "list")) or in_box(a.x, a.y, box(img, "sidebar"))):
-        out(ok=False, error="拒绝: 只允许点击会话列表区(84..385)或左侧栏; 聊天区/输入框禁止点击")
+        out(ok=False, error="拒绝: 只允许点击会话列表区或左侧栏; 聊天区/输入框禁止点击")
     s = guard_interact(); focus(h)
     ax, ay = abs_xy(h, a.x + random.randint(-3, 3), a.y + random.randint(-2, 2)); move_human(ax, ay)
     user32.mouse_event(0x0002, 0, 0, 0, 0); time.sleep(random.uniform(0.05, 0.12)); user32.mouse_event(0x0004, 0, 0, 0, 0)
@@ -185,7 +248,7 @@ def c_click(a):
 
 _stop = threading.Event()
 def c_alarm(a):
-    ack = os.path.join(D, "ack"); 
+    ack = os.path.join(D, "ack")
     if os.path.exists(ack): os.remove(ack)
     end = time.time() + a.seconds
     open(os.path.join(D, "alarm.log"), "a", encoding="utf-8").write(f"{datetime.datetime.now():%F %T} {a.msg}\n")
@@ -197,17 +260,18 @@ def c_sleep(a):
     t = random.uniform(a.min, a.max); time.sleep(t); out(slept=round(t, 1))
 
 def c_status(a):
-    h = find_hwnd(); s = load()
-    out(window=bool(h), minimized=bool(h and win32gui.IsIconic(h)), idle_s=int(idle_seconds()), today_interactions=s.get("count", 0) if s.get("day") == str(datetime.date.today()) else 0, cap=CFG["daily_cap"])
+    """窗口/空闲/限流状态 + 心跳看门狗(读 watch_state.json 的 last_beat)。"""
+    h = find_hwnd(); s = load(); w = load_watch()
+    lb = w.get("last_beat")
+    age = int(time.time() - lb) if lb else None
+    out(window=bool(h), minimized=bool(h and win32gui.IsIconic(h)), idle_s=int(idle_seconds()),
+        today_interactions=s.get("count", 0) if s.get("day") == str(datetime.date.today()) else 0,
+        cap=CFG["daily_cap"], watch_active=w.get("active", False), last_beat_age_s=age,
+        beat_stale=(age is not None and age > 600))
 
-# ---------------- 判读策略配置(可随时调整) ----------------
-WATCH_CFG = os.path.join(D, "watch_config.json")
-def load_watch_cfg():
-    try: return json.load(open(WATCH_CFG, encoding="utf-8"))
-    except Exception: return dict(focus_people=[], focus_groups=[], ignore_groups=[], at_groups=[], group_policy="at_only", notes="")
-
+# ---------------- 判读策略配置 ----------------
 def c_config(a):
-    """快捷调整判读策略: 重点人/重点群/忽略群/仅@关注群名单 + 群默认策略。用户可随时说'把X加入重点群'让 agent 调。"""
+    """快捷调整判读策略: 重点人/重点群/忽略群/仅@关注群名单 + 群默认策略。"""
     c = load_watch_cfg(); lists = ("focus_people", "focus_groups", "ignore_groups", "at_groups")
     if a.show: out(ok=True, config=c, path=WATCH_CFG)
     if a.add:
@@ -221,23 +285,144 @@ def c_config(a):
     elif a.policy:
         if a.policy not in ("at_only", "all", "none"): out(ok=False, error="policy 只能是 at_only/all/none")
         c["group_policy"] = a.policy
+    elif a.notes is not None:
+        c["notes"] = a.notes
     else:
-        out(ok=False, error="请给 --show / --add KEY VAL / --remove KEY VAL / --policy at_only|all|none")
-    json.dump(c, open(WATCH_CFG, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    out(ok=True, config=c, path=WATCH_CFG)
+        out(ok=False, error="请给 --show / --add KEY VAL / --remove KEY VAL / --policy at_only|all|none / --notes TEXT")
+    save_watch_cfg(c); out(ok=True, config=c, path=WATCH_CFG)
 
-p = argparse.ArgumentParser(prog="wxtool"); sp = p.add_subparsers(dest="cmd", required=True)
-x = sp.add_parser("shot"); x.add_argument("--region", choices=["full", "list", "chat"], default="full"); x.set_defaults(f=c_shot)
-sp.add_parser("check").set_defaults(f=c_check)
-sp.add_parser("restore").set_defaults(f=c_restore)
-sp.add_parser("status").set_defaults(f=c_status)
-x = sp.add_parser("sweep"); x.add_argument("--pages", type=int, default=4); x.add_argument("--step", type=int, default=3); x.add_argument("--force", action="store_true", help="初始化时跳过空闲护栏(需用户在场同意)"); x.set_defaults(f=c_sweep)
-x = sp.add_parser("scroll"); x.add_argument("--dir", choices=["up", "down"], required=True); x.add_argument("--n", type=int, default=3); x.set_defaults(f=c_scroll)
-x = sp.add_parser("click"); x.add_argument("--x", type=int, required=True); x.add_argument("--y", type=int, required=True); x.set_defaults(f=c_click)
-x = sp.add_parser("alarm"); x.add_argument("--msg", default="微信有情况"); x.add_argument("--seconds", type=int, default=300); x.set_defaults(f=c_alarm)
-x = sp.add_parser("sleep"); x.add_argument("--min", type=float, default=30); x.add_argument("--max", type=float, default=75); x.set_defaults(f=c_sleep)
-x = sp.add_parser("config"); x.add_argument("--show", action="store_true"); x.add_argument("--add", nargs=2, metavar=("KEY", "VAL")); x.add_argument("--remove", nargs=2, metavar=("KEY", "VAL")); x.add_argument("--policy", choices=["at_only", "all", "none"]); x.set_defaults(f=c_config)
-a = p.parse_args(); a.f(a)
+# ---------------- 值守状态(原子写入, agent 优先用本命令而非直接 Write) ----------------
+def c_state(a):
+    s = load_watch()
+    if a.show: out(ok=True, state=s, path=WATCH_STATE)
+    if a.init:
+        s = dict(active=True, start=datetime.datetime.now().isoformat(timespec="seconds"),
+                 job_id="", next_due=0, last_beat=time.time(), events=[])
+        save_watch(s); out(ok=True, state=s, action="init")
+    if a.stop:
+        s["active"] = False; s["last_beat"] = time.time(); save_watch(s); out(ok=True, state=s, action="stop")
+    if a.beat:
+        s["last_beat"] = time.time(); save_watch(s); out(ok=True, last_beat=s["last_beat"])
+    if a.job_id is not None:
+        s["job_id"] = a.job_id; save_watch(s); out(ok=True, job_id=a.job_id)
+    if a.next_due is not None:
+        s["next_due"] = a.next_due; s["last_beat"] = time.time(); save_watch(s); out(ok=True, next_due=a.next_due)
+    if a.add_event:
+        try: ev = json.loads(a.add_event)
+        except Exception as e: out(ok=False, error=f"add_event 不是合法 JSON: {e}")
+        events = s.setdefault("events", [])
+        if not any(x.get("name") == ev.get("name") and x.get("summary") == ev.get("summary") for x in events):
+            events.append(ev); save_watch(s); added = True
+        else: added = False
+        out(ok=True, added=added, event_count=len(events))
+    out(ok=False, error="请给 --show / --init / --stop / --beat / --job-id ID / --next-due N / --add-event JSON")
 
+# ---------------- 自检 / 校准 / 清理 ----------------
+def c_doctor(a):
+    """一键自检: 依赖、DPI、窗口、截图、红点、空闲、配置、截图目录。全部输出 JSON。"""
+    checks = []
+    def add(name, ok, detail, suggest="", optional=False):
+        checks.append(dict(name=name, ok=bool(ok), detail=str(detail), suggest=suggest, optional=optional))
+    add("python", sys.version_info >= (3, 10), f"{sys.version.split()[0]}", "需 Python 3.10+" if sys.version_info < (3, 10) else "")
+    add("deps", True, f"pywin32/pillow/numpy 已加载; wxtool {VERSION}", "pip install pywin32 pillow numpy")
+    dpi = "unknown"
+    try:
+        val = ctypes.c_uint(); ctypes.windll.shcore.GetProcessDpiAwareness(None, ctypes.byref(val)); dpi = int(val.value)
+    except Exception:
+        try: dpi = "user32-aware" if user32.IsProcessDPIAware() else "unaware"
+        except Exception: pass
+    add("dpi_aware", dpi not in ("unaware", 0, "unknown"), f"DPI awareness={dpi}", "若为 unaware, 截图会缩放错位; 重启 python 或检查 display scaling")
+    h = find_hwnd()
+    add("wechat_window", bool(h), f"hwnd={h}" if h else "未找到标题'微信'的 Qt 主窗口", "确认微信 4.x 已登录且窗口存在")
+    if h:
+        add("not_minimized", not win32gui.IsIconic(h), f"minimized={win32gui.IsIconic(h)}", "先运行 wxtool.py restore")
+        img = None
+        try:
+            img = grab(h); add("screenshot", img.width > 100 and img.height > 100, f"{img.size}", "PrintWindow 失败; 检查窗口/显卡/DPI")
+        except Exception as e:
+            add("screenshot", False, str(e), "PrintWindow 失败; 检查窗口/显卡/DPI")
+        if img is not None:
+            try:
+                bd = badges(img); add("badge_detect", True, f"红点数={len(bd)} (仅信息, 0 也可能正常)", "深色/免打扰灰点可能需调 red_ratio/red_min")
+            except Exception as e:
+                add("badge_detect", False, str(e), "深色/免打扰灰点可能需调 red_ratio/red_min")
+    add("idle_detection", idle_seconds() >= 0, f"idle={int(idle_seconds())}s", "GetLastInputInfo 异常")
+    add("wxtool_config", os.path.exists(CFG_PATH), CFG_PATH if os.path.exists(CFG_PATH) else "用默认布局(可用 calibrate 生成)", "运行 calibrate 生成 wxtool_config.json", optional=True)
+    add("watch_config", os.path.exists(WATCH_CFG), WATCH_CFG if os.path.exists(WATCH_CFG) else "未初始化判读配置", "首次初始化后会生成", optional=True)
+    add("watch_state", os.path.exists(WATCH_STATE), WATCH_STATE if os.path.exists(WATCH_STATE) else "未启动值守", "说'开始监控'后生成", optional=True)
+    try:
+        testp = os.path.join(SHOTS, ".doctor.tmp")
+        with open(testp, "w") as f: f.write("x")
+        os.remove(testp)
+        removed, left = cleanup_shots()
+        add("shots_dir", True, f"可写; 现有 {left} 张, 本次清理 {removed} 张", "")
+    except Exception as e:
+        add("shots_dir", False, str(e), "检查 scripts/shots/ 权限")
+    failed = [c["name"] for c in checks if not c["ok"] and not c["optional"]]
+    optional_failed = [c["name"] for c in checks if not c["ok"] and c["optional"]]
+    out(ok=not failed, version=VERSION, checks=checks, passed=len(checks) - len(failed) - len(optional_failed), total=len(checks),
+        failed=failed, optional_failed=optional_failed)
 
+def c_calibrate(a):
+    """窗口布局校准: 按当前窗口尺寸的比例(并用亮度梯度找列表/聊天分界线)生成 list_box/sidebar_box, 写入 wxtool_config.json。
+    生成后 agent 务必 shot --region list 读图确认分割正确。"""
+    h = need_window(); img = grab(h); w, hh = img.size
+    old = list(CFG["list_box"])
+    x0 = a.x0 if a.x0 is not None else round(w * 0.084)
+    y0 = a.y0 if a.y0 is not None else round(hh * 0.13)
+    x1 = a.x1 if a.x1 is not None else None
+    detected = None
+    if x1 is None:
+        try:
+            gray = np.array(img.convert("L")).astype(np.int16)
+            band = gray[int(hh * 0.15):int(hh * 0.9), :]
+            grad = np.abs(np.diff(band, axis=1)).mean(axis=0)
+            lo, hi = int(w * 0.25), int(w * 0.5)
+            peak = lo + int(np.argmax(grad[lo:hi]))
+            if grad[peak] > 4: detected = peak + 1
+        except Exception: pass
+        x1 = detected if detected else round(w * 0.385)
+    new_cfg = dict(CFG)
+    new_cfg["list_box"] = [x0, y0, x1, None]
+    new_cfg["sidebar_box"] = [0, y0, x0, None]
+    atomic_dump(CFG_PATH, new_cfg)
+    CFG.update(new_cfg)
+    p = os.path.join(SHOTS, f"calib_{datetime.datetime.now():%H%M%S}.png")
+    img.crop(box(img, "list")).save(p)
+    out(ok=True, window=[w, hh], old_box=old, new_box=[x0, y0, x1, None],
+        method="gradient" if detected and a.x1 is None else "ratio", config=CFG_PATH, verify_shot=p,
+        tip="agent 请读 verify_shot 确认列表完整、未混入聊天区; 不对可用 --x0/--y0/--x1 手动覆盖")
 
+def c_purge(a):
+    n = 0
+    for name in os.listdir(SHOTS):
+        p = os.path.join(SHOTS, name)
+        if os.path.isfile(p) and name.lower().endswith(".png"):
+            try: os.remove(p); n += 1
+            except Exception: pass
+    out(ok=True, removed=n, tip="截图已全部清除(隐私)")
+
+# ---------------- 参数解析 ----------------
+def build_parser():
+    p = argparse.ArgumentParser(prog="wxtool"); sp = p.add_subparsers(dest="cmd", required=True)
+    x = sp.add_parser("shot"); x.add_argument("--region", choices=["full", "list", "chat"], default="full"); x.set_defaults(f=c_shot)
+    sp.add_parser("check").set_defaults(f=c_check)
+    sp.add_parser("restore").set_defaults(f=c_restore)
+    sp.add_parser("status").set_defaults(f=c_status)
+    x = sp.add_parser("sweep"); x.add_argument("--pages", type=int, default=4); x.add_argument("--step", type=int, default=3); x.add_argument("--force", action="store_true", help="初始化时跳过空闲护栏(需用户在场同意)"); x.set_defaults(f=c_sweep)
+    x = sp.add_parser("scroll"); x.add_argument("--dir", choices=["up", "down"], required=True); x.add_argument("--n", type=int, default=3); x.set_defaults(f=c_scroll)
+    x = sp.add_parser("click"); x.add_argument("--x", type=int, required=True); x.add_argument("--y", type=int, required=True); x.set_defaults(f=c_click)
+    x = sp.add_parser("alarm"); x.add_argument("--msg", default="微信有情况"); x.add_argument("--seconds", type=int, default=300); x.set_defaults(f=c_alarm)
+    x = sp.add_parser("sleep"); x.add_argument("--min", type=float, default=30); x.add_argument("--max", type=float, default=75); x.set_defaults(f=c_sleep)
+    x = sp.add_parser("config"); x.add_argument("--show", action="store_true"); x.add_argument("--add", nargs=2, metavar=("KEY", "VAL")); x.add_argument("--remove", nargs=2, metavar=("KEY", "VAL")); x.add_argument("--policy", choices=["at_only", "all", "none"]); x.add_argument("--notes"); x.set_defaults(f=c_config)
+    x = sp.add_parser("state"); x.add_argument("--show", action="store_true"); x.add_argument("--init", action="store_true"); x.add_argument("--stop", action="store_true"); x.add_argument("--beat", action="store_true"); x.add_argument("--job-id"); x.add_argument("--next-due", type=int); x.add_argument("--add-event", metavar="JSON"); x.set_defaults(f=c_state)
+    sp.add_parser("doctor").set_defaults(f=c_doctor)
+    x = sp.add_parser("calibrate"); x.add_argument("--x0", type=int); x.add_argument("--y0", type=int); x.add_argument("--x1", type=int); x.set_defaults(f=c_calibrate)
+    sp.add_parser("purge").set_defaults(f=c_purge)
+    return p
+
+def main():
+    a = build_parser().parse_args(); a.f(a)
+
+if __name__ == "__main__":
+    main()

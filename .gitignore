@@ -11,3 +11,7 @@ export-ca.ps1
 wxtool_config.json
 scripts/wxtool_config.json
 *.pem
+*.tmp
+watch_daemon.log
+alarm.log
+ack

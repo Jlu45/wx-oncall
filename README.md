@@ -2,11 +2,11 @@
 
 > 人离开电脑(午睡 / 打球 / 开会)时,让 AI agent 替你盯 Windows 微信;有真正重要的消息,就让你的手机**系统级响铃**叫醒你。
 
-![platform](https://img.shields.io/badge/platform-Windows-blue) ![python](https://img.shields.io/badge/python-3.10%2B-green) ![license](https://img.shields.io/badge/license-MIT-lightgrey) ![mode](https://img.shields.io/badge/mode-read--only-success)
+![platform](https://img.shields.io/badge/platform-Windows-blue) ![python](https://img.shields.io/badge/python-3.10%2B-green) ![license](https://img.shields.io/badge/license-MIT-lightgrey) ![mode](https://img.shields.io/badge/mode-read--only-success) [English](README.en.md)
 
 ## 它是什么
 
-一个给通用 AI agent(CodeBuddy / Codex / Claude Code 等)用的 **Skill**:
+一个主要面向 **Codex CLI / Claude Code(CC)** 的 **Skill**(CodeBuddy 也可用,且额外自带 CronCreate 心跳):
 
 - **只读**:`wxtool.py` 只做窗口截图、滚动会话列表、点击会话——**从不输入文字、从不发消息**。
 - **视觉判断,不用 OCR**:agent 直接读截图,按内容(而非发送者身份)判断重要性。
@@ -17,7 +17,7 @@
 
 ```mermaid
 flowchart LR
-    A[定时心跳] --> B{到检查时间?}
+    A[调度器唤醒] --> B{到检查时间?}
     B -- 否 --> A
     B -- 是 --> C[wxtool check<br/>廉价变化检测]
     C -- 无变化 --> A
@@ -29,7 +29,7 @@ flowchart LR
     G --> A
 ```
 
-用户回来说"我回来了" → 停止任务 → 输出按级别排序的中文汇总。
+用户回来说"我回来了" → 停止调度 → 输出按级别排序的中文汇总。
 
 ## 快速开始
 
@@ -45,10 +45,9 @@ pip install pywin32 pillow numpy
 
 ```powershell
 git clone https://github.com/Jlu45/wx-oncall.git
-# 复制/克隆到 agent 的 skills 目录,例如:
-#   CodeBuddy 用户级  ~/.codebuddy/skills/wx-oncall/
-#   CodeBuddy 项目级  <项目>/.codebuddy/skills/wx-oncall/
-#   其他 agent        放到其 skills 目录,或直接把 SKILL.md 交给它读
+# 放到 agent 的 skills 目录,例如:
+#   CodeBuddy  ~/.codebuddy/skills/wx-oncall/
+#   Codex/CC   放到其 skills 目录,或直接把 SKILL.md 交给它读
 ```
 
 ### 3. 对 agent 说
@@ -57,34 +56,67 @@ git clone https://github.com/Jlu45/wx-oncall.git
 
 首次初始化会依次:问手机品牌 → 登录厂商云"查找设备"(**账号/验证码由你手动输入**) → 测试微信截图 → 扫描会话列表并让你确认重点目标。完成后说 **"开始监控"**,回来说 **"我回来了"**。
 
+### 4. 启动值守循环
+
+agent 自己无法常驻,必须靠外部调度唤醒。按你用的 agent 二选一:
+
+| agent | 调度方式 |
+|---|---|
+| **CodeBuddy** | agent 内置 `CronCreate` 每 2 分钟心跳 + 随机门控(它自己建) |
+| **Codex CLI / Claude Code(CC)** | 在**另一个终端**运行 `watch_daemon.py`,它按 next_due 到点调用 agent CLI 跑一轮 |
+
+```powershell
+# Codex / CC:先说"开始监控"生成状态,再另开终端运行
+python "<skill-dir>/scripts/watch_daemon.py" --agent codex      # Claude Code 用 --agent claude
+# --dry-run 查看命令;--quiet 23:00-07:00 免打扰;CLI 参数不兼容用 --cmd 覆盖
+```
+
+调度器只负责唤醒和刷新心跳,不读微信、不判断。Ctrl+C 即停,或回来说"我回来了"由 agent 置 `active=false` 并汇总。
+
 ## 常用命令(agent 调用,输出均为 JSON)
 
 | 命令 | 作用 |
 |---|---|
-| `wxtool.py check` | 廉价变化检测(红点/画面差异),决定是否需要读图 |
-| `wxtool.py sweep --pages 4 --step 3` | 滑动会话列表并逐页截图 |
-| `wxtool.py shot --region full\|list\|chat` | 单张截图 |
-| `wxtool.py restore` | 恢复最小化的微信窗口 |
-| `wxtool.py config --show` | 查看判读配置(群策略、重点目标等) |
+| `doctor` | **一键自检**:依赖 / DPI / 窗口 / 截图 / 红点 / 配置 / 截图目录 |
+| `status` | 窗口/最小化/空闲秒数/今日交互/心跳新鲜度 |
+| `check` | 廉价变化检测(列表 hash + 红点),决定是否需要读图 |
+| `sweep --pages 4 --step 3` | 滑动会话列表并逐屏截图(默认 4 屏,翻过置顶看上浮消息) |
+| `shot --region full\|list\|chat` | 单张截图,返回 `offset` 供点击换算 |
+| `click --x X --y Y` | 只允许点会话列表区/左侧栏 |
+| `config --show\|--add\|--remove\|--policy\|--notes` | 查看/调整判读配置(原子写入) |
+| `state --show\|--init\|--stop\|--beat\|--next-due N\|--add-event JSON` | 值守状态原子读写(自带事件去重) |
+| `calibrate` | 窗口布局校准(比例+亮度梯度找分界线,生成 verify_shot 供读图确认) |
+| `purge` | 清空截图(隐私) |
+
+## 自检与测试
+
+```powershell
+python "<skill-dir>/scripts/wxtool.py" doctor      # 装好后先跑,排错也先跑
+python -m unittest discover -s tests                # 纯函数单元测试(不碰微信)
+```
+
+截图自动清理:最多保留最近 40 张且不超过 24 小时,可在 `wxtool_config.json` 调 `shots_keep` / `shots_max_age_h`。
 
 ## 安全护栏
 
 - 永不输入文字/按键;点击仅限会话列表与左侧栏。
-- 两次交互最小间隔、每日交互上限、用户空闲 ≥45s 才操作。
-- 遇到需要键盘的安全验证:记录事件并停止,**不绕过**。
+- 两次交互最小间隔 15s、每日上限 60、用户空闲 ≥45s 才操作;遇需键盘的安全验证 → 记 window 事件并停,**不绕过**。
+- 判读配置/状态一律用 `config`/`state` 命令改(原子写入),避免崩溃损坏文件。
+- 心跳看门狗:`last_beat` 超过 900s 未更新会提示"调度中断,可能漏看"。
 
 ## 隐私与数据流(请务必了解)
 
 - 截图保存在本地 `scripts/shots/`,配置与状态文件已加入 `.gitignore`,不会进仓库。
-- ⚠️ **agent 读图 = 截图内容会发送给你所用 agent 对应的大模型服务**。如不接受,请勿对敏感会话使用,并用"判读配置"屏蔽相应群/联系人。
+- ⚠️ **agent 读图 = 截图内容会发送给你所用 agent 对应的大模型服务**。如不接受,请勿对敏感会话使用,并用 `config --add ignore_groups` 屏蔽。
 - 响铃只点击云服务按钮,不发送任何聊天内容。
 - 账号密码/验证码不写入任何文件。
 
 ## 已知限制
 
-- 仅支持 Windows 微信 4.x;界面坐标依赖默认布局,改变窗口大小/缩放后可能需重新校准(`wxtool_config.json`)。
+- 仅支持 Windows 微信 4.x;界面坐标依赖默认布局,改变窗口大小/缩放后跑 `calibrate`(或手动改 `wxtool_config.json`)。
 - 点击使用真实鼠标移动,用户正在操作电脑时会自动让行。
-- 值守任务是会话级:agent 窗口关闭或电脑睡眠即失效。
+- 值守是会话级:Cron 关窗口即失效;Daemon 靠另一终端进程,Ctrl+C 即停。电脑睡眠/锁屏则轮询不触发。
+- 红点检测用相对红通道差值(自适应明暗主题);免打扰灰点检测不到,靠读图补。
 - 视觉判断可能误判,**请勿作为唯一的关键事务保障**。
 
 ## 免责声明
@@ -95,16 +127,24 @@ git clone https://github.com/Jlu45/wx-oncall.git
 
 ```
 wx-oncall/
-├── SKILL.md              # agent 操作手册(入口)
-├── README.md
-├── LICENSE
-├── requirements.txt
-├── ROADMAP.md            # 优化规划
-├── references/架构说明.md
-└── scripts/wxtool.py     # 截图/滑动/点击/限流工具
+├── SKILL.md                       # agent 入口(轻量主文件)
+├── README.md / README.en.md
+├── LICENSE / requirements.txt / ROADMAP.md
+├── watch_config.example.json      # 判读配置示例
+├── references/
+│   ├── 判读与配置.md              # 判读维度/点开看内容/群优先级/分级
+│   ├── 通知响铃.md                # 浏览器语义定位/各品牌页/失败降级
+│   ├── 首次初始化.md              # 三步初始化流程
+│   ├── 值守调度.md                # Cron vs Daemon/状态字段/看门狗/风控
+│   ├── poll_prompt.md             # 每轮检查 prompt(Cron 与 Daemon 共用)
+│   └── 架构说明.md                # 架构背景与验收
+├── scripts/
+│   ├── wxtool.py                  # 截图/滑动/点击/限流/自检/原子状态
+│   └── watch_daemon.py            # Codex/CC 通用调度器
+└── tests/test_wxtool.py           # 纯函数单元测试
 ```
 
-运行时在 `scripts/` 生成 `watch_config.json` / `watch_state.json` / `wxtool_state.json` / `shots/`(均已忽略)。
+运行时在 `scripts/` 生成 `watch_config.json` / `watch_state.json` / `wxtool_state.json` / `shots/` / `watch_daemon.log`(均已忽略)。
 
 ## License
 
