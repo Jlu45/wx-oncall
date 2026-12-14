@@ -8,3 +8,6 @@ browser_profile/
 ca-bundle.pem
 gh-login.ps1
 export-ca.ps1
+wxtool_config.json
+scripts/wxtool_config.json
+*.pem
