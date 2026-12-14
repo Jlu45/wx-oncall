@@ -44,15 +44,17 @@ class TestBox(unittest.TestCase):
         self.assertEqual((x0, y0, x1, y1), (84, 90, 385, 300))
 
 class TestRestore(unittest.TestCase):
+    @patch.object(wx, "focus")
     @patch.object(wx.time, "sleep")
     @patch.object(wx, "guard_interact")
     @patch.object(wx, "idle_seconds", return_value=60)
     @patch.object(wx.win32gui, "ShowWindow")
     @patch.object(wx.win32gui, "IsIconic", side_effect=[True, False])
-    def test_restores_minimized_window_when_idle(self, iconic, show, idle, guard, sleep):
+    def test_restores_minimized_window_when_idle(self, iconic, show, idle, guard, sleep, focus):
         self.assertTrue(wx.restore_minimized(123))
         show.assert_called_once_with(123, wx.win32con.SW_RESTORE)
         guard.assert_called_once()
+        focus.assert_called_once_with(123)
 
     @patch.object(wx, "idle_seconds", return_value=3)
     @patch.object(wx.win32gui, "ShowWindow")
@@ -71,6 +73,15 @@ class TestRestore(unittest.TestCase):
     def test_failed_restore_reports_failure(self, iconic, show, idle, guard, sleep):
         with self.assertRaises(SystemExit) as result:
             wx.restore_minimized(123)
+        self.assertEqual(result.exception.code, 1)
+
+    @patch.object(wx.time, "sleep")
+    @patch.object(wx.win32gui, "GetForegroundWindow", return_value=999)
+    @patch.object(wx.win32gui, "SetForegroundWindow")
+    @patch.object(wx.win32gui, "IsIconic", return_value=False)
+    def test_focus_failure_stops_before_mouse_input(self, iconic, set_foreground, foreground, sleep):
+        with self.assertRaises(SystemExit) as result:
+            wx.focus(123)
         self.assertEqual(result.exception.code, 1)
 
 class TestAtomicIO(unittest.TestCase):

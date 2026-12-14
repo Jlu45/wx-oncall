@@ -159,8 +159,10 @@ def abs_xy(h, x, y):
 def focus(h):
     if win32gui.IsIconic(h): win32gui.ShowWindow(h, win32con.SW_RESTORE)
     try: win32gui.SetForegroundWindow(h)
-    except Exception: pass
+    except Exception: pass  # Windows 可能拒绝后台进程抢占前台, 下面验证实际结果
     time.sleep(0.4)
+    if win32gui.GetForegroundWindow() != h:
+        out(ok=False, state="FOREGROUND_BLOCKED", error="Windows 未允许微信切到前台; 请切回微信后重试")
 
 def move_human(x, y):
     p = wt.POINT(); user32.GetCursorPos(ctypes.byref(p)); sx, sy = p.x, p.y
@@ -184,6 +186,7 @@ def restore_minimized(h):
         time.sleep(0.5)
         if win32gui.IsIconic(h):
             out(ok=False, state="MINIMIZED", error="微信窗口恢复失败, 稍后重试")
+        focus(h)
     except Exception as e:
         out(ok=False, state="MINIMIZED", error=f"微信窗口恢复失败: {e}")
     return True
