@@ -8,7 +8,7 @@
 
 - **No automatic replies**: captures screenshots, scrolls the chat list and opens chats without typing or sending messages. Opening a chat may clear its unread indicator.
 - **Importance judgment (relationship × content)**: the agent reads screenshots and judges importance by combining *who* sent it with *what was said* — neither sender identity alone nor a single line of text. You can ask the agent to adjust how selective its judgments and alerts are at any time.
-- **Auto sweep**: cheap change pre-check, then verify the true top of the list, scroll all the way to the bottom with per-screen capture, and return to a verified top. Unread chats do not bubble to the top, so a fixed number of wheel events cannot stand in for reaching either edge of a long list.
+- **Unread navigation** uses the chat icon to cycle through numbered unread badges and checks nearby chats. Muted groups further down the list may be missed.
 - **Graded alerts**: `urgent` can ring a device through a supported vendor's "Find device" service; other levels do not ring. Support and behavior in silent mode depend on the vendor and device.
 - **Low frequency, risk-aware**: randomized intervals, daily cap, yields when you use the PC, stops at security checks.
 - **State & self-check**: concurrency-safe atomic state writes, heartbeat watchdog, one-command `doctor`, automatic screenshot cleanup.
@@ -37,7 +37,7 @@ flowchart LR
     B -- No --> A
     B -- Yes --> C[wxtool check<br/>cheap change detection]
     C -- No change --> A
-    C -- Changed --> D[sweep screenshots + agent reads<br/>relationship × content grading]
+    C -- Changed --> D[unread navigation + agent reads<br/>relationship × content grading]
     D --> E[Open chat, read body, finalize grade]
     E -- urgent --> F[Browser rings cloud device to alert you]
     E -- needs a reply --> G[Log event + draft reply]

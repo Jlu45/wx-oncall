@@ -34,6 +34,38 @@ class TestBadges(unittest.TestCase):
         # 免打扰灰点: 红通道不占优, 不应被当成红点
         self.assertEqual(wx.badges(dot_image((255, 255, 255), (150, 150, 150))), [])
 
+class TestNavigation(unittest.TestCase):
+    def test_sidebar_requires_green_icon_and_separate_red_badge(self):
+        img = Image.new("RGB", (500, 600), "white")
+        d = ImageDraw.Draw(img)
+        d.ellipse((51, 122, 69, 140), fill=(250,81,81))
+        self.assertEqual(wx.sidebar_state(img), (False, True))
+        d.rectangle((39,134,52,146), fill=(0,195,117))
+        self.assertEqual(wx.sidebar_state(img), (True, True))
+
+    def test_background_wheel_stops_on_focus(self):
+        with patch.object(wx, "win32gui") as gui, contextlib.redirect_stdout(io.StringIO()):
+            gui.GetForegroundWindow.return_value = 4
+            with self.assertRaises(SystemExit):
+                wx.background_wheel(4, 30, 100, -2)
+            gui.PostMessage.assert_not_called()
+
+    def test_partial_ack_not_full(self):
+        data={"pending_hash":"a","last_sweep_ack":12}
+        with patch.object(wx,"load",return_value=data), patch.object(wx,"save"), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            wx.c_check(SimpleNamespace(ack="a",partial=True))
+        self.assertEqual(data["last_sweep_ack"],12)
+        self.assertGreater(data["last_scan_ack"],12)
+        self.assertNotIn("pending_hash",data)
+
+    def test_cycle_or_stalled(self):
+        for values,expected in [([1,2,3,1,2],"CYCLE"),([1,1,1],"STALLED")]:
+            with tempfile.TemporaryDirectory() as d, patch.object(wx,"SHOTS",d), patch.object(wx,"need_window",return_value=1), patch.object(wx,"guard_interact"), patch.object(wx,"focus"), patch.object(wx,"commit"), patch.object(wx,"jump_unread"), patch.object(wx,"sidebar_state",return_value=(True,True)), patch.object(wx,"grab",return_value=Image.new("RGB",(500,600))), patch.object(wx,"_list_hash",side_effect=values), patch.object(wx,"win32gui") as gui, patch.object(wx,"abs_xy",return_value=(225,405)), patch.object(wx.time,"sleep"), contextlib.redirect_stdout(io.StringIO()) as buf, self.assertRaises(SystemExit):
+                gui.GetForegroundWindow.return_value=1
+                gui.IsIconic.return_value=False
+                wx.c_unread(None)
+            self.assertEqual(json.loads(buf.getvalue())["state"],expected)
+
 class TestBox(unittest.TestCase):
     def test_in_box(self):
         b = (84, 90, 385, 300)

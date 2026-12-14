@@ -154,6 +154,13 @@ def badges(img):
     a = np.array(img.crop((x0, y0, x1, y1))).astype(np.int16)
     r, g, b = a[..., 0], a[..., 1], a[..., 2]
     red = (r > g * CFG["red_ratio"]) & (r > b * CFG["red_ratio"]) & (r > CFG["red_min"])
+    # 排除头像内部和预览文字。窄位置带仅作提示，不决定是否读图。
+    red[:, :int(CFG.get("badge_min_x", 30))] = False
+    red[:, int(CFG.get("badge_max_x", 78)):] = False
+    core = red & (r >= 240) & (abs(g - 81) < 15) & (abs(b - 81) < 15)
+    core[:, :48] = False
+    if core.sum() >= 30:
+        red = core
     ys, xs = np.nonzero(red)
     if len(ys) < 12: return []
     ys_sorted = np.sort(np.unique(ys)); groups, cur = [], [ys_sorted[0]]
@@ -164,7 +171,7 @@ def badges(img):
     res = []
     for gg in groups:
         m = (ys >= gg[0]) & (ys <= gg[-1])
-        if 30 <= m.sum() <= 800: res.append(dict(x=int(xs[m].mean()) + x0, y=int((gg[0] + gg[-1]) / 2) + y0, px=int(m.sum())))
+        if 30 <= m.sum() <= 800 and 6 <= len(gg) <= 29 and (xs[m].mean() >= 48 or m.sum() >= 180): res.append(dict(x=int(xs[m].mean()) + x0, y=int((gg[0] + gg[-1]) / 2) + y0, px=int(m.sum())))
     return res
 
 def cleanup_shots(protected=()):
@@ -254,7 +261,11 @@ def c_check(a):
         s = load()
         if s.get("pending_hash") != a.ack:
             out(ok=False, state="ACK_MISMATCH", error="待处理版本已变化或不存在, 请重新检查")
-        s.pop("pending_hash", None); s["last_sweep_ack"] = time.time(); save(s)
+        s.pop("pending_hash", None)
+        s["last_scan_ack"] = time.time()
+        if not getattr(a, "partial", False):
+            s["last_sweep_ack"] = s["last_scan_ack"]
+        save(s)
         out(ok=True, state="ACKNOWLEDGED")
     h = find_hwnd()
     if not h: out(ok=False, state="NO_WINDOW", error="找不到微信窗口")
@@ -264,12 +275,13 @@ def c_check(a):
     arr = np.array(sm) // 24            # 量化, 抗抗锯齿抖动
     hs = hashlib.md5(arr.tobytes()).hexdigest()
     s = load(); old = s.get("list_hash")
-    periodic = time.time() - s.get("last_sweep_ack", 0) >= CFG["full_sweep_interval_s"]
-    if old != hs or periodic:
+    periodic = time.time() - s.get("last_scan_ack", s.get("last_sweep_ack", 0)) >= CFG["full_sweep_interval_s"]
+    sidebar = sidebar_state(img)[1]
+    if old != hs or periodic or sidebar:
         s["pending_hash"] = hs
     s["list_hash"] = hs; pending = s.get("pending_hash"); save(s)
     out(state="CHANGED" if pending else "UNCHANGED", first=old is None, restored=restored, badges=bd, badge_count=len(bd),
-        pending_token=pending, periodic=periodic,
+        pending_token=pending, periodic=periodic, sidebar_badge=sidebar,
         hint="完成扫描和处理后用 check --ack <pending_token> 确认; 失败时不要确认")
 
 def c_restore(a):
@@ -304,6 +316,84 @@ def verify_pointer(h, x, y):
     if win32gui.GetForegroundWindow() != h or win32gui.GetCursorPos() != (x, y):
         out(ok=False, state="INPUT_INTERRUPTED", error="前台窗口或鼠标位置改变，已停止操作，请重新扫描")
 
+def background_wheel(h, x, y, ticks):
+    if win32gui.GetForegroundWindow() == h or win32gui.IsIconic(h):
+        out(ok=False, state="INPUT_INTERRUPTED", error="微信已切到前台或被最小化，停止后台扫描")
+    sx, sy = abs_xy(h, x, y)
+    win32gui.PostMessage(h, 0x020A, (120 * ticks & 0xffff) << 16,
+                         ((sy & 0xffff) << 16) | (sx & 0xffff))
+
+def sidebar_state(img):
+    # 仅接受经过实测的布局与绿色聊天图标，其他缩放/界面交给视觉核对。
+    a = np.asarray(img.convert("RGB"))
+    green = a[134:147, 39:53]
+    badge = a[120:143, 51:79]
+    selected = ((green[:,:,0] < 60) & (green[:,:,1] > 145) & (green[:,:,2] < 155)).sum()
+    red = ((badge[:,:,0] > 210) & (badge[:,:,1] < 125) & (badge[:,:,2] < 125)).sum()
+    return bool(selected > 90), bool(red >= 35)
+
+def jump_unread(h):
+    if win32gui.GetForegroundWindow() != h or win32gui.IsIconic(h):
+        out(ok=False, state="INPUT_INTERRUPTED", error="微信前台状态变化")
+    x, y = win32gui.ScreenToClient(h, abs_xy(h, 46, 140))
+    for msg in (0x201, 0x202, 0x203, 0x202):
+        win32gui.PostMessage(h, msg, int(msg != 0x202), (y << 16) | x)
+        time.sleep(.065)
+    time.sleep(.75)
+
+def c_unread(a):
+    h = need_window()
+    s = guard_interact()
+    focus(h)
+    if getattr(a, "next", False):
+        if sidebar_state(grab(h)) != (True, True):
+            out(ok=False, state="NO_TARGET", error="无法确认聊天图标和未读角标")
+        commit(s)
+        jump_unread(h)
+        c_shot(argparse.Namespace(region="list"))
+        return
+    commit(s)
+    paths, seen = [], set()
+    reason = "LIMIT"
+    for i in range(13):
+        img = grab(h)
+        selected, badge = sidebar_state(img)
+        crop = img.crop(box(img, "list"))
+        key = _list_hash(crop)
+        if i and key in seen:
+            reason = "CYCLE" if len(seen) > 1 else "STALLED"
+            break
+        if i:
+            seen.add(key)
+        path = os.path.join(SHOTS, f"unread_{time.time_ns()}.png")
+        crop.save(path)
+        paths.append(path)
+        if not selected or not badge:
+            reason = "NO_BADGE" if selected else "LAYOUT_UNKNOWN"
+            break
+        if i < 12:
+            jump_unread(h)
+    if reason in ("CYCLE", "NO_BADGE", "STALLED"):
+        # 免打扰群不参与数字角标循环，仅在当前位置附近补看三屏。
+        def nearby(ticks):
+            if win32gui.GetForegroundWindow() != h or win32gui.IsIconic(h):
+                out(ok=False, state="INPUT_INTERRUPTED", error="前台状态改变，停止补扫")
+            x, y = abs_xy(h, 225, 405)
+            win32gui.PostMessage(h, 0x020A, (ticks * 120 & 65535) << 16,
+                                 ((y & 65535) << 16) | (x & 65535))
+            time.sleep(.45)
+        for _ in range(3):
+            nearby(-6)
+            img = grab(h)
+            path = os.path.join(SHOTS, f"nearby_{time.time_ns()}.png")
+            img.crop(box(img, "list")).save(path)
+            paths.append(path)
+        for _ in range(3):
+            nearby(6)
+    cleanup_shots(set(paths))
+    out(ok=reason in ("CYCLE", "NO_BADGE"), state=reason, shots=paths,
+        full_coverage=False, tip="按截图去重并核对数字角标，免打扰群需短扫；仅使用最新截图坐标")
+
 def c_sweep(a):
     """滑遍整个会话列表并逐屏截图(纯视觉)。
 
@@ -313,13 +403,22 @@ def c_sweep(a):
     只保存内容真正变化的屏, 避免长列表产生几十张重复截图拖慢 agent 读图。"""
     if a.pages < 3 or a.step < 1:
         out(ok=False, error="pages 至少为 3, step 至少为 1")
-    h = need_window(); s = guard_interact(force=a.force)
+    h = need_window()
+    background = getattr(a, "background", False)
+    if background and a.step > 6:
+        out(ok=False, error="后台步长不能超过 6")
+    s = guard_interact(force=a.force)
     b = box(grab(h), "list"); x, y = (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
-    focus(h); ax, ay = abs_xy(h, x, y); move_human(ax, ay)
+    if not background:
+        focus(h); ax, ay = abs_xy(h, x, y); move_human(ax, ay)
     def wheel(d):
         verify_pointer(h, ax, ay)
         user32.mouse_event(0x0800, 0, 0, (120 if d == "up" else -120), 0)
     def scroll(direction):
+        if background:
+            background_wheel(h, x, y, a.step if direction == "up" else -a.step)
+            time.sleep(0.45)
+            return
         for _ in range(a.step):
             wheel(direction); time.sleep(0.1)
         time.sleep(0.3)
@@ -354,6 +453,9 @@ def c_sweep(a):
     returned_top, return_probes = _stabilize_edge(current_hash, lambda: scroll("up"), max(a.pages, 30))
     paths = [p for _, p in shots]
     commit(s); removed, left = cleanup_shots(set(paths))
+    if background and len(paths) < 2:
+        out(ok=False, state="NO_SCROLL_PROOF", reached_bottom=False, shots=paths,
+            error="后台滚动未观察到变化，不能确认覆盖，等空闲后前台复核")
     out(ok=True, state="SWEEP", shots=paths, pages=len(paths), reached_bottom=reached_bottom,
         top_reached=top_reached, returned_top=returned_top, probes=probes, top_probes=top_probes,
         return_probes=return_probes, max_pages=a.pages, removed_old=removed, shots_left=left,
@@ -399,7 +501,8 @@ def c_status(a):
     age = int(time.time() - lb) if lb else None
     ack = s.get("last_sweep_ack")
     sweep_age = int(time.time() - ack) if ack else None
-    out(last_sweep_age_s=sweep_age, sweep_pending=bool(s.get("pending_hash")),
+    scan = s.get("last_scan_ack", ack)
+    out(last_scan_age_s=int(time.time() - scan) if scan else None, last_sweep_age_s=sweep_age, sweep_pending=bool(s.get("pending_hash")),
         sweep_due=sweep_age is None or sweep_age >= CFG["full_sweep_interval_s"],
         window=bool(h), minimized=bool(h and win32gui.IsIconic(h)), idle_s=int(idle_seconds()),
         today_interactions=s.get("count", 0) if s.get("day") == str(datetime.date.today()) else 0,
@@ -572,10 +675,11 @@ def c_release(a):
 def build_parser():
     p = argparse.ArgumentParser(prog="wxtool"); sp = p.add_subparsers(dest="cmd", required=True)
     x = sp.add_parser("shot"); x.add_argument("--region", choices=["full", "list", "chat"], default="full"); x.set_defaults(f=c_shot)
-    x = sp.add_parser("check"); x.add_argument("--ack", metavar="TOKEN", help="完成扫描后确认待处理版本"); x.set_defaults(f=c_check)
+    x = sp.add_parser("check"); x.add_argument("--ack", metavar="TOKEN", help="完成扫描后确认待处理版本"); x.add_argument("--partial", action="store_true", help="仅确认未读跳转和短扫，不更新全量时间"); x.set_defaults(f=c_check)
     sp.add_parser("restore").set_defaults(f=c_restore)
     sp.add_parser("status").set_defaults(f=c_status)
-    x = sp.add_parser("sweep"); x.add_argument("--pages", type=int, default=60, help="最多扫多少屏(到列表底部会自动提前停)"); x.add_argument("--step", type=int, default=2, help="每次下滚的滚轮格数"); x.add_argument("--force", action="store_true", help="初始化时跳过空闲护栏(需用户在场同意)"); x.set_defaults(f=c_sweep)
+    x = sp.add_parser("unread"); x.add_argument("--next", action="store_true"); x.set_defaults(f=c_unread)
+    x = sp.add_parser("sweep"); x.add_argument("--pages", type=int, default=60, help="最多扫多少屏(到列表底部会自动提前停)"); x.add_argument("--step", type=int, default=2, help="每次下滚的滚轮格数"); x.add_argument("--force", action="store_true", help="初始化时跳过空闲护栏(需用户在场同意)"); x.add_argument("--background", action="store_true", help="仅向后台微信列表投递滚轮，不移动系统鼠标"); x.set_defaults(f=c_sweep)
     x = sp.add_parser("scroll"); x.add_argument("--dir", choices=["up", "down"], required=True); x.add_argument("--n", type=int, default=3); x.set_defaults(f=c_scroll)
     x = sp.add_parser("click"); x.add_argument("--x", type=int, required=True); x.add_argument("--y", type=int, required=True); x.set_defaults(f=c_click)
     x = sp.add_parser("alarm"); x.add_argument("--msg", default="微信有情况"); x.add_argument("--seconds", type=int, default=300); x.set_defaults(f=c_alarm)
