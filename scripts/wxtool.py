@@ -1,5 +1,5 @@
 ﻿# -*- coding: utf-8 -*-
-"""wxtool: 给 Codex / Claude Code(CC) 等通用 agent 用的 Windows 微信"眼和手"命令行工具。
+"""wxtool: 给通用 agent 用的 Windows 微信"眼和手"命令行工具(不绑定具体 agent/CLI)。
 
 agent 自己看截图、自己判断；本工具只负责:
   截图、廉价变化检测、受限的滚动/点击、限流、状态文件原子读写、自检。

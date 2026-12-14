@@ -6,7 +6,7 @@
 
 ## 它是什么
 
-一个主要面向 **Codex CLI / Claude Code(CC)** 的 **Skill**(CodeBuddy 也可用,且额外自带 CronCreate 心跳):
+一个**通用 AI agent Skill**——不绑定任何具体 agent、CLI 或桌面端;agent 先自检自身能力再自行适配:
 
 - **只读**:`wxtool.py` 只做窗口截图、滚动会话列表、点击会话——**从不输入文字、从不发消息**。
 - **视觉判断,不用 OCR**:agent 直接读截图,按内容(而非发送者身份)判断重要性。
@@ -45,9 +45,7 @@ pip install pywin32 pillow numpy
 
 ```powershell
 git clone https://github.com/Jlu45/wx-oncall.git
-# 放到 agent 的 skills 目录,例如:
-#   CodeBuddy  ~/.codebuddy/skills/wx-oncall/
-#   Codex/CC   放到其 skills 目录,或直接把 SKILL.md 交给它读
+# 放到你所用 agent 的 skills 目录,或直接把 SKILL.md 交给它读
 ```
 
 ### 3. 对 agent 说
@@ -58,20 +56,19 @@ git clone https://github.com/Jlu45/wx-oncall.git
 
 ### 4. 启动值守循环
 
-agent 自己无法常驻,必须靠外部调度唤醒。按你用的 agent 二选一:
+agent 自己无法常驻,必须靠某种调度机制唤醒。**用什么由 agent 自检决定**,skill 不绑定具体 agent / CLI / 工具:
 
-| agent | 调度方式 |
-|---|---|
-| **CodeBuddy** | agent 内置 `CronCreate` 每 2 分钟心跳 + 随机门控(它自己建) |
-| **Codex CLI / Claude Code(CC)** | 在**另一个终端**运行 `watch_daemon.py`,它按 next_due 到点调用 agent CLI 跑一轮 |
+- 有内置定时/计划任务能力 → 用它做心跳,prompt 用 `references/poll_prompt.md`;
+- 有桌面端 hooks / 自动化 / 系统计划任务 → 用你熟悉的方式定期触发一轮;
+- 能跑后台脚本 → 可用可选的通用辅助 `watch_daemon.py`,它只做 `next_due` 门控 + `last_beat` 心跳 + 执行你提供的 `--cmd`:
+  ```powershell
+  python "<skill-dir>/scripts/watch_daemon.py" --cmd "你的调用命令 %PROMPT%"
+  # --dry-run 查看将执行的命令;--quiet 23:00-07:00 免打扰
+  # %PROMPT% 会被替换为轮询 prompt,%SKILL% 为 skill 目录
+  ```
+- 能长时间保持会话 → 会话内自己按 `next_due` 节奏等待并执行。
 
-```powershell
-# Codex / CC:先说"开始监控"生成状态,再另开终端运行
-python "<skill-dir>/scripts/watch_daemon.py" --agent codex      # Claude Code 用 --agent claude
-# --dry-run 查看命令;--quiet 23:00-07:00 免打扰;CLI 参数不兼容用 --cmd 覆盖
-```
-
-调度器只负责唤醒和刷新心跳,不读微信、不判断。Ctrl+C 即停,或回来说"我回来了"由 agent 置 `active=false` 并汇总。
+无论哪种方式,通用接口只有三样:`watch_state.json` + `wxtool.py state/config` 命令 + `poll_prompt.md`。回来说"我回来了"→ agent 取消自己建的调度并置 `active=false`,输出汇总。
 
 ## 常用命令(agent 调用,输出均为 JSON)
 
@@ -115,7 +112,7 @@ python -m unittest discover -s tests                # 纯函数单元测试(不�
 
 - 仅支持 Windows 微信 4.x;界面坐标依赖默认布局,改变窗口大小/缩放后跑 `calibrate`(或手动改 `wxtool_config.json`)。
 - 点击使用真实鼠标移动,用户正在操作电脑时会自动让行。
-- 值守是会话级:Cron 关窗口即失效;Daemon 靠另一终端进程,Ctrl+C 即停。电脑睡眠/锁屏则轮询不触发。
+- 值守的存活取决于你用的调度机制(窗口关掉/进程结束/任务过期都会失效)。电脑睡眠/锁屏则轮询不触发。
 - 红点检测用相对红通道差值(自适应明暗主题);免打扰灰点检测不到,靠读图补。
 - 视觉判断可能误判,**请勿作为唯一的关键事务保障**。
 
@@ -135,12 +132,12 @@ wx-oncall/
 │   ├── 判读与配置.md              # 判读维度/点开看内容/群优先级/分级
 │   ├── 通知响铃.md                # 浏览器语义定位/各品牌页/失败降级
 │   ├── 首次初始化.md              # 三步初始化流程
-│   ├── 值守调度.md                # Cron vs Daemon/状态字段/看门狗/风控
-│   ├── poll_prompt.md             # 每轮检查 prompt(Cron 与 Daemon 共用)
+│   ├── 值守调度.md                # 自选调度方式/状态字段/看门狗/风控
+│   ├── poll_prompt.md             # 每轮检查 prompt(与调度方式无关)
 │   └── 架构说明.md                # 架构背景与验收
 ├── scripts/
 │   ├── wxtool.py                  # 截图/滑动/点击/限流/自检/原子状态
-│   └── watch_daemon.py            # Codex/CC 通用调度器
+│   └── watch_daemon.py            # 可选通用调度辅助(--cmd 自定义,不绑定 agent)
 └── tests/test_wxtool.py           # 纯函数单元测试
 ```
 

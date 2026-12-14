@@ -1,11 +1,11 @@
 ---
 name: wx-oncall
-description: 用户说"开始监控/盯一会儿"、"初始化微信值守"或"我回来了"时使用。让 agent 临时替用户盯 Windows 微信(4.x):wxtool.py 截图/滑动/点击,agent 自己视觉读图判读,urgent 事件用浏览器自动化点手机厂商云服务"查找设备"的响铃按钮叫醒用户。主要面向 Codex CLI 与 Claude Code(CC);CodeBuddy 也可用(额外有 CronCreate 心跳)。
+description: 用户说"开始监控/盯一会儿"、"初始化微信值守"或"我回来了"时使用。让 agent 临时替用户盯 Windows 微信(4.x):wxtool.py 截图/滑动/点击,agent 自己视觉读图判读,urgent 事件用浏览器自动化点手机厂商云服务"查找设备"的响铃按钮叫醒用户。通用 skill,不绑定具体 agent/CLI/调度工具;用什么调度由 agent 自检决定。
 ---
 
 # 微信值守 · wx-oncall
 
-> **主要面向 Codex CLI / Claude Code(CC)**;CodeBuddy 是超集(多一个 CronCreate 心跳工具)。本文件是入口,细节按下方索引**按需读取** reference,不要一次全读。
+> **通用 skill,不绑定任何具体 agent / CLI / 桌面端 / 调度工具。** 先自检你具备什么能力(定时?后台?浏览器自动化?),再按自己的方式适配;本文件只定义接口与约束,不规定用哪个工具。细节按下方索引**按需读取** reference,不要一次全读。
 > **路径约定**:`<skill-dir>` = 本 SKILL.md 所在目录。脚本在 `<skill-dir>/scripts/`,运行时配置/状态/截图也生成在那里(wxtool.py 以自身目录为基准)。执行时替换成实际路径。
 
 ## 用户意图
@@ -19,7 +19,7 @@ description: 用户说"开始监控/盯一会儿"、"初始化微信值守"或"�
 | 用户说 | 你要做 |
 |---|---|
 | "初始化微信值守" / 刚装上 | 读 `references/首次初始化.md` 并完整走一遍(云服务登录 → 测微信截图 → 扫会话定目标) |
-| "开始监控/盯一会儿" | 读 `references/值守调度.md` → 按 agent 能力选 Cron(CodeBuddy)或 Daemon(Codex/CC)启动 |
+| "开始监控/盯一会儿" | 读 `references/值守调度.md` → 用你自己的调度能力安排唤醒(skill 不绑定具体方式) |
 | "我回来了/停/别盯了" | 读 `references/值守调度.md` 的「手动结束」→ 停调度 + 分级汇总 |
 | "把 X 加入重点群/仅@群/忽略群" | 读 `references/判读与配置.md` → 用 `config` 命令即时改并回显 |
 | 排错 / 截图错位 | 先跑 `doctor`;布局问题跑 `calibrate` |
@@ -37,15 +37,15 @@ python "<skill-dir>/scripts/wxtool.py" config --show|--add KEY VAL|--remove KEY 
 python "<skill-dir>/scripts/wxtool.py" state --show|--init|--stop|--beat|--job-id ID|--next-due N|--add-event JSON
 python "<skill-dir>/scripts/wxtool.py" calibrate                    # 窗口布局校准(生成 wxtool_config.json + verify_shot)
 python "<skill-dir>/scripts/wxtool.py" purge                        # 清空截图(隐私)
-python "<skill-dir>/scripts/watch_daemon.py" --agent codex|claude|auto   # Codex/CC 调度器(另一终端常驻)
+python "<skill-dir>/scripts/watch_daemon.py" --cmd "你的调用命令 %PROMPT%"  # 可选通用调度辅助(不绑定 agent)
 ```
 
-截图走 PrintWindow,被其他窗口遮挡也能截,**最小化截不到**。截图自动清理:最多保留最近 40 张且不超过 24 小时。
+截图走 PrintWindow,被其他窗口遮挡也能截,**最小化截不到**。截图自动清理:最多保留最近 40 张且不超过 24 小时。`watch_daemon.py` 是可选的通用调度辅助(需 `--cmd` 提供你自己的调用命令),用你自己的调度机制时可完全不用。
 
 ## 值守循环(精简版,细节见 reference)
 
 ```
-while active(由调度器唤醒,每轮结束退出):
+while active(由你选定的调度机制唤醒,每轮结束退出):
   config --show                         # 每次判读前读最新配置
   check
   NO_WINDOW/MINIMIZED 连续2轮 → restore,仍失败记 kind=window 事件
@@ -74,13 +74,13 @@ while active(由调度器唤醒,每轮结束退出):
 | `references/判读与配置.md` | 判读维度、点开看内容、群过滤优先级、config 各项、kind 分级、去重 |
 | `references/通知响铃.md` | urgent 响铃:浏览器语义定位、各品牌查找页、登录态持久化、失败降级链 |
 | `references/首次初始化.md` | 刚装上 skill:自检 + 云服务登录 + 测截图 + 扫会话定目标 |
-| `references/值守调度.md` | 启动/结束、Cron vs Daemon、state 字段、心跳看门狗、风控、接口边界 |
-| `references/poll_prompt.md` | 每次唤醒执行的一轮检查 prompt(Cron 的 prompt / Daemon 读取它) |
+| `references/值守调度.md` | 启动/结束、如何自选调度方式、state 字段、心跳看门狗、风控、接口边界 |
+| `references/poll_prompt.md` | 每次唤醒执行的一轮检查 prompt(与调度方式无关) |
 | `references/架构说明.md` | 架构背景与验收标准(开发/排错时) |
 
 ## 已知限制与隐私
 
-- 电脑不能睡眠/锁屏;微信不能最小化。值守是会话级(Cron 关窗口即失效;Daemon 靠另一终端进程)。
+- 电脑不能睡眠/锁屏;微信不能最小化。值守的存活取决于你用的调度机制(窗口关掉/进程结束/任务过期都会失效)。
 - 列表预览只有最新一条且会截断;红点靠颜色/面积,免打扰灰点检测不到,靠读图补。
 - ⚠️ **agent 读图 = 截图会发送给你所用 agent 对应的大模型服务商**。不接受就别对敏感会话用,并用 `config --add ignore_groups` 屏蔽。
 - 视觉判断可能误判,**请勿作为唯一的关键事务保障**。

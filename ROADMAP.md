@@ -5,8 +5,8 @@
 | # | 问题 | 严重度 | 状态 |
 |---|---|---|---|
 | 1 | README 声称"不上传任何服务"不准确 | 高 | 已修:如实说明读图会发给模型服务商 |
-| 2 | cron 表达式与文档不一致 | 中 | 已修:心跳 `*/2` + next_due 门控,文档统一 |
-| 3 | 强绑定 CodeBuddy 的 CronCreate/CronDelete | 中 | 已修:新增 `watch_daemon.py` 供 Codex/CC 用 |
+| 2 | 心跳周期与文档不一致 | 中 | 已修:周期唤醒 + next_due 门控,文档统一 |
+| 3 | 强绑定具体 agent 的定时工具 | 中 | 已修:改为通用接口(状态文件+state 命令+轮询 prompt),调度方式由 agent 自选;`watch_daemon.py` 仅作可选辅助 |
 | 4 | 单点通知:只有"手机响铃" | 中 | 已修:失败降级链(重试 → 本地蜂鸣 → window 事件告知) |
 | 5 | 坐标写死(list_box 等) | 中 | 已修:`wxtool.py calibrate` 按比例+亮度梯度校准 |
 | 6 | 无自检命令 | 中 | 已修:`wxtool.py doctor` 一键自检 |
@@ -28,7 +28,7 @@
 
 ### P1 (已完成)
 - [x] SKILL.md 瘦身:主文件 6.6KB,初始化/通知/判读/调度拆到 references/ 按需加载
-- [x] 通用调度方案:`watch_daemon.py` 循环调用 codex/claude CLI,支持 --cmd/--dry-run/--quiet
+- [x] 通用调度方案:状态文件 + state 命令 + 轮询 prompt,调度方式由 agent 自选;`watch_daemon.py` 为不绑定 agent 的可选辅助(--cmd/--dry-run/--quiet)
 - [x] 心跳看门狗:`last_beat` 每次循环刷新,>900s 提示可能漏看
 - [x] 通知多通道兜底:云响铃失败 → 重试 → 本地蜂鸣 → window 事件告知(只发"失败原因"不带聊天内容)
 - [x] 窗口布局自动校准 `wxtool.py calibrate`(比例 + 亮度梯度,生成 verify_shot)

@@ -1,17 +1,22 @@
 # -*- coding: utf-8 -*-
-"""watch_daemon: 给没有 CronCreate 工具的 agent(Codex CLI / Claude Code 等)用的值守调度器。
+"""watch_daemon: 可选的通用值守调度辅助(完全不绑定任何 agent / CLI / 桌面应用)。
 
-它不读微信、不做判断——只做三件事:
-  1. 读 watch_state.json 的 next_due 做随机门控(到点才唤醒 agent);
-  2. 每次循环刷新 last_beat(心跳看门狗, agent 或用户回来时可发现调度器已死);
-  3. 到点时用一次性 CLI 调用 agent, 把 poll_prompt 交给它执行一轮检查, 然后等它返回。
+本 skill 不假设你用的是哪个 agent、是 CLI 还是桌面端、有没有 cron。
+调度方式一律由 agent 自检后自行决定:内置的定时任务/计划能力、系统计划任务、
+桌面端 hooks/自动化、后台脚本循环、或在会话里自己按节奏工作,都可以。
 
-用法(先说"开始监控"生成 watch_state.json, 再在**另一个终端**跑):
-  python watch_daemon.py --agent codex          # 自动探测 codex / claude / codebuddy
-  python watch_daemon.py --agent claude --dry-run
-  python watch_daemon.py --cmd "myagent -p %PROMPT%"   # 自定义命令模板
+watch_daemon.py 只是其中一种可选的通用实现,它只做三件事:
+  1. 读 watch_state.json 的 next_due 做门控(到点才执行);
+  2. 每轮刷新 last_beat(心跳看门狗);
+  3. 到点执行【你通过 --cmd 提供的命令】,把轮询 prompt 交给它跑一轮,然后等它返回。
 
-按 Ctrl+C 停止调度器(state.active 不变; 用户回来说"我回来了"由 agent 置 false 并汇总)。
+它不认识任何具体 agent,不读微信,不做判断。--cmd 由使用者/agent 按自己的调用方式给出:
+  python watch_daemon.py --cmd "你的调用命令 %PROMPT%"     # %PROMPT%=轮询 prompt, %SKILL%=skill 目录
+  python watch_daemon.py --cmd "..." --dry-run            # 先看会执行什么
+若 agent 用自己的调度机制(如内置定时器),本脚本可完全不用——通用接口只有:
+  状态文件 watch_state.json + wxtool.py state/config 命令 + references/poll_prompt.md。
+
+按 Ctrl+C 停止(state.active 不变; 用户回来说"我回来了"由 agent 置 false 并汇总)。
 """
 import argparse, datetime, json, os, re, shlex, subprocess, sys, time
 
@@ -21,14 +26,6 @@ STATE = os.path.join(D, "watch_state.json")
 PROMPT_FILE = os.path.join(ROOT, "references", "poll_prompt.md")
 LOG = os.path.join(D, "watch_daemon.log")
 WXT = os.path.join(D, "wxtool.py")
-
-# 命令模板(token 列表, 避免 Windows 路径反斜杠被 shlex 吃掉): %PROMPT% = 轮询 prompt, %SKILL% = skill 根目录。
-# 按你的 CLI 版本用 --cmd 覆盖(该字符串用 posix=False 解析, 保留反斜杠)。
-PRESETS = {
-    "codex": ["codex", "exec", "--skip-git-repo-check", "--full-auto", "--cd", "%SKILL%", "%PROMPT%"],
-    "claude": ["claude", "-p", "%PROMPT%", "--cwd", "%SKILL%", "--allowedTools", "Bash,Read,Write,Edit,Glob,Grep,ToolSearch,DeferExecuteTool"],
-    "codebuddy": ["codebuddy", "-p", "%PROMPT%"],
-}
 
 def log(msg):
     line = f"[{datetime.datetime.now():%F %T}] {msg}"
@@ -56,57 +53,36 @@ def in_quiet(quiet):
     now = datetime.datetime.now(); cur = now.hour * 60 + now.minute
     return (cur >= start and cur < end) if start <= end else (cur >= start or cur < end)
 
-def detect():
-    for k in ("codex", "claude", "codebuddy"):
-        try:
-            subprocess.run([k, "--help"], capture_output=True, timeout=8)
-            return k
-        except FileNotFoundError: pass
-        except Exception: return k
-    return None
-
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--agent", choices=list(PRESETS) + ["auto"], default="auto")
-    ap.add_argument("--cmd", help="覆盖命令模板, 含 %%PROMPT%% 与 %%SKILL%% 占位符")
+    ap = argparse.ArgumentParser(description="通用值守调度辅助: 门控 + 心跳 + 执行你提供的 --cmd")
+    ap.add_argument("--cmd", required=True, help="到点时执行的命令模板, 须含 %%PROMPT%%(轮询 prompt); 可含 %%SKILL%%(skill 目录)。怎么调用 agent 由你决定")
     ap.add_argument("--prompt-file", default=PROMPT_FILE)
     ap.add_argument("--poll", type=int, default=30, help="未到点时每隔多少秒检查一次停止/时钟(默认30)")
-    ap.add_argument("--cooldown", type=int, default=60, help="两次 agent 调用之间最小间隔秒(默认60)")
+    ap.add_argument("--cooldown", type=int, default=60, help="两次调用之间最小间隔秒(默认60)")
     ap.add_argument("--quiet", metavar="HH:MM-HH:MM", help="免打扰时段, 例如 23:00-07:00(仅跳过检查, 不结束值守)")
     ap.add_argument("--max-hours", type=float, default=12, help="最长运行小时数兜底(默认12)")
-    ap.add_argument("--dry-run", action="store_true", help="只打印将执行的命令, 不调用 agent")
+    ap.add_argument("--dry-run", action="store_true", help="只打印将执行的命令, 不实际执行")
     a = ap.parse_args()
 
-    agent = a.agent
-    if agent == "auto":
-        agent = detect()
-        if not agent:
-            if a.cmd: agent = "custom"
-            else: log("未检测到 codex/claude/codebuddy CLI; 请用 --cmd 指定命令模板"); return 2
-    template = a.cmd or PRESETS[agent]
-    if isinstance(template, str):
-        # 自定义命令串: posix=False 保留 Windows 路径反斜杠; 去掉 token 外层引号
-        argv = shlex.split(template, posix=False)
-        argv = [t[1:-1] if len(t) > 1 and t[0] in "\"'" and t[-1] == t[0] else t for t in argv]
-    else:
-        argv = list(template)
+    # posix=False 保留 Windows 路径反斜杠; 去掉 token 外层引号
+    argv = shlex.split(a.cmd, posix=False)
+    argv = [t[1:-1] if len(t) > 1 and t[0] in "\"'" and t[-1] == t[0] else t for t in argv]
     if "%PROMPT%" not in argv: log("命令模板必须含 %PROMPT% 占位符"); return 2
 
     try: prompt = open(a.prompt_file, encoding="utf-8").read()
     except Exception as e: log(f"读取 prompt 失败: {e}"); return 2
     prompt = prompt.replace("<skill-dir>", ROOT)
     argv = [ROOT if t == "%SKILL%" else prompt if t == "%PROMPT%" else t for t in argv]
-    shown_cmd = " ".join(PRESETS[agent]) if not a.cmd else a.cmd
 
     st = read_state()
     if not st.get("active"):
         log("watch_state.json 未处于 active=true; 请先说'开始监控'再启动调度器"); return 2
     lb = st.get("last_beat")
-    if lb and time.time() - lb > 900: log(f"警告: 上次心跳距今 {int(time.time()-lb)}s, 调度器可能曾中断")
+    if lb and time.time() - lb > 900: log(f"警告: 上次心跳距今 {int(time.time()-lb)}s, 调度可能曾中断")
 
     end_at = time.time() + a.max_hours * 3600
-    log(f"值守调度启动: agent={agent}, 免打扰={a.quiet or '无'}, 最长={a.max_hours}h")
-    log(f"agent 命令: {shown_cmd}")
+    log(f"值守调度启动: 免打扰={a.quiet or '无'}, 最长={a.max_hours}h")
+    log(f"执行命令(由使用者提供): {a.cmd}")
     if a.dry_run:
         log("dry-run: " + " ".join(shlex.quote(x) for x in argv[:6]) + " ..."); return 0
 
@@ -124,15 +100,15 @@ def main():
             if now < due or now - last_call < a.cooldown:
                 time.sleep(min(a.poll, max(1, int(min(due - now, a.poll)))))
                 continue
-            log(f"到点, 唤醒 agent 执行一轮检查 (job={st.get('job_id','-')})")
+            log(f"到点, 执行一轮检查 (job={st.get('job_id','-')})")
             try:
                 t0 = time.time()
                 r = subprocess.run(argv, cwd=ROOT, timeout=1800)
-                log(f"agent 返回 code={r.returncode}, 用时 {int(time.time()-t0)}s")
+                log(f"命令返回 code={r.returncode}, 用时 {int(time.time()-t0)}s")
             except subprocess.TimeoutExpired:
-                log("agent 超时(>30min), 本轮跳过")
+                log("命令超时(>30min), 本轮跳过")
             except Exception as e:
-                log(f"agent 调用失败: {e}")
+                log(f"命令执行失败: {e}")
             last_call = time.time()
             beat()
         else:

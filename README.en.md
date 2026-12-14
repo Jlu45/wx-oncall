@@ -2,7 +2,7 @@
 
 > Step away from your PC (nap, ball game, meeting) and let an AI agent watch Windows WeChat for you. When something truly important arrives, it triggers your phone's **system-level ring** to wake you up.
 
-Designed primarily for **Codex CLI** and **Claude Code (CC)**. CodeBuddy also works and additionally has a built-in cron tool.
+A **generic AI-agent skill** — it does not assume any particular agent, CLI, or desktop app. The agent inspects its own capabilities and adapts; the skill only defines interfaces and constraints.
 
 ![platform](https://img.shields.io/badge/platform-Windows-blue) ![python](https://img.shields.io/badge/python-3.10%2B-green) ![license](https://img.shields.io/badge/license-MIT-lightgrey) ![mode](https://img.shields.io/badge/mode-read--only-success)
 
@@ -27,17 +27,20 @@ Then tell the agent: **"Initialize WeChat on-call"**. It will ask your phone bra
 
 Start with **"Start monitoring"**; stop with **"I'm back"** (you get a graded Chinese summary).
 
-## Scheduling: Codex / CC vs CodeBuddy
+## Scheduling (agent decides)
 
-| Agent | How the loop runs |
-|---|---|
-| CodeBuddy | built-in `CronCreate` heartbeat + randomized gate |
-| Codex CLI / Claude Code | run `watch_daemon.py` in a **second terminal** — it wakes the agent CLI once per due check |
+The agent cannot stay resident by itself; something must wake it. **How is up to the agent** — no binding to any specific agent/CLI/tool:
 
-```powershell
-python "<skill-dir>/scripts/watch_daemon.py" --agent codex     # or --agent claude
-# --dry-run to inspect the command; --quiet 23:00-07:00 for DND; --cmd to override CLI flags
-```
+- Built-in scheduler / planned tasks → use it as the heartbeat; prompt = `references/poll_prompt.md`.
+- Desktop hooks / automation / OS task scheduler → trigger one check round your own way.
+- Background script OK → optional generic helper `watch_daemon.py` does only `next_due` gating + `last_beat` heartbeat + runs **your** `--cmd`:
+  ```powershell
+  python "<skill-dir>/scripts/watch_daemon.py" --cmd "your agent invocation %PROMPT%"
+  # --dry-run inspect; --quiet 23:00-07:00 DND; %PROMPT% = poll prompt, %SKILL% = skill dir
+  ```
+- Long-lived session → wait on `next_due` yourself.
+
+The generic interface is always just: `watch_state.json` + `wxtool.py state/config` + `poll_prompt.md`.
 
 ## Commands (agent-facing, JSON output)
 
