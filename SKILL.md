@@ -30,17 +30,18 @@ description: 用户提到微信值守/监控/盯微信/"我回来了"等相关�
 python "<skill-dir>/scripts/wxtool.py" doctor                      # 一键自检(依赖/DPI/窗口/截图/红点/配置/目录)
 python "<skill-dir>/scripts/wxtool.py" status                       # 窗口/空闲/今日交互/心跳新鲜度
 python "<skill-dir>/scripts/wxtool.py" check                        # 廉价变化检测:列表 hash + 红点(不看图)
-python "<skill-dir>/scripts/wxtool.py" sweep --pages 4 --step 3     # 主命令:滑遍列表逐屏截图(视觉读图)
+python "<skill-dir>/scripts/wxtool.py" sweep --pages 60 --step 2    # 主命令:滑到列表底部逐屏截图(视觉读图)
 python "<skill-dir>/scripts/wxtool.py" shot --region list|chat|full # 单张截图,返回 offset 供点击换算
 python "<skill-dir>/scripts/wxtool.py" click --x X --y Y            # 仅允许点列表区/左侧栏
 python "<skill-dir>/scripts/wxtool.py" config --show|--add KEY VAL|--remove KEY VAL|--policy none|at_only|all
 python "<skill-dir>/scripts/wxtool.py" state --show|--init|--stop|--beat|--job-id ID|--next-due N|--add-event JSON
 python "<skill-dir>/scripts/wxtool.py" calibrate                    # 窗口布局校准(生成 wxtool_config.json + verify_shot)
 python "<skill-dir>/scripts/wxtool.py" purge                        # 清空截图(隐私)
+python "<skill-dir>/scripts/wxtool.py" release                      # 每轮结束释放 orca_poll.lock / orca_sweep_pending(无论成败都要调用)
 python "<skill-dir>/scripts/watch_daemon.py" --cmd "你的调用命令 %PROMPT%"  # 可选通用调度辅助(不绑定 agent)
 ```
 
-截图走 PrintWindow,被其他窗口遮挡也能截,最小化时无法截图。`check` 在电脑空闲且符合交互限制时会恢复最小化的微信窗口、尝试切到前台并验证;若 Windows 拒绝切换或用户正在操作,停止交互并保留待处理状态、稍后重试。截图自动清理:最多保留最近 40 张且不超过 24 小时。`watch_daemon.py` 是可选的通用调度辅助(需 `--cmd` 提供你自己的调用命令),用你自己的调度机制时可完全不用。
+截图走 PrintWindow,被其他窗口遮挡也能截,最小化时无法截图。`check` 在电脑空闲且符合交互限制时会恢复最小化的微信窗口、尝试切到前台并验证;若 Windows 拒绝切换或用户正在操作,停止交互并保留待处理状态、稍后重试。**有未读消息的会话不会自动浮到列表顶部**,所以 `sweep` 默认最多扫 60 屏、连续两屏哈希不变才判定到底,只有 `reached_bottom=true` 才能确认已覆盖全部会话;只滑顶部几屏会漏掉深处的未读。`check` 返回 CHANGED 会给出 `pending_token`,扫描处理完成后用 `check --ack <token>` 确认,失败不要确认。截图自动清理:最多保留最近 40 张且不超过 24 小时。`watch_daemon.py` 是可选的通用调度辅助(需 `--cmd` 提供你自己的调用命令),用你自己的调度机制时可完全不用。
 
 ## 值守循环(精简版,细节见 reference)
 
@@ -50,12 +51,14 @@ while active(由你选定的调度机制唤醒,每轮结束退出):
   check
   NO_WINDOW/MINIMIZED → 保留待处理状态并重试,持续失败记 kind=window 事件
   if state==CHANGED:
-     sweep --pages 4 --step 3 → 逐张视觉读图
+     sweep --pages 60 --step 2 → 确认 reached_bottom=true,逐张视觉读图(只滑顶部会漏消息)
      按配置过滤群 → 命中(未读/红点/@)的【必做】click + shot --region chat 看内容再定级
      "@我/@所有人但内容无关紧要" → noise,不记不提醒
      state --add-event 记事件(含 t/name/kind/why/summary,自带去重)
      urgent → 浏览器点云服务响铃(失败按「通知响铃」降级链)
      读完点"文件传输助手"等无关会话再离开
+     check --ack <pending_token>            # 全部处理成功后才确认,失败保留待处理
+  release                                  # 每轮结束释放调度锁(失败也要调用)
   state --next-due <now + rand(300,480)>    # 5–8 分钟随机门控
 ```
 

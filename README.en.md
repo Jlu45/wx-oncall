@@ -8,7 +8,7 @@
 
 - **No automatic replies**: captures screenshots, scrolls the chat list and opens chats without typing or sending messages. Opening a chat may clear its unread indicator.
 - **Importance judgment (relationship × content)**: the agent reads screenshots and judges importance by combining *who* sent it with *what was said* — neither sender identity alone nor a single line of text. You can ask the agent to adjust how selective its judgments and alerts are at any time.
-- **Auto sweep**: cheap change pre-check, then automatic scrolling and per-screen capture to cover off-screen chats.
+- **Auto sweep**: cheap change pre-check, then scroll all the way to the bottom of the list with per-screen capture. Unread chats do not bubble to the top, so scanning only the top screens misses messages — the sweep must reach the bottom.
 - **Graded alerts**: `urgent` can ring a device through a supported vendor's "Find device" service; other levels do not ring. Support and behavior in silent mode depend on the vendor and device.
 - **Low frequency, risk-aware**: randomized intervals, daily cap, yields when you use the PC, stops at security checks.
 - **State & self-check**: atomic state/config, heartbeat watchdog, one-command `doctor`, automatic screenshot cleanup.
