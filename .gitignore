@@ -5,3 +5,6 @@ watch_state.json
 watch_config.json
 wxtool_state.json
 browser_profile/
+ca-bundle.pem
+gh-login.ps1
+export-ca.ps1
