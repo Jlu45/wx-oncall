@@ -1,4 +1,4 @@
-# 微信值守 Skill (wechat-watch)
+# 微信值守 Skill (wx-oncall)
 
 一个给通用 AI agent（CodeBuddy / Codex / Claude 等）用的技能：临时离开电脑时（午睡、打球），让 agent 远程盯 Windows 微信消息，有你关注的消息就用浏览器自动化触发手机系统级响铃叫醒你。
 
@@ -14,8 +14,8 @@
 
 把本目录整个放到 agent 的 skills 目录，例如：
 
-- CodeBuddy 用户级：`~/.codebuddy/skills/wechat-watch/`
-- CodeBuddy 项目级：`<项目>/.codebuddy/skills/wechat-watch/`
+- CodeBuddy 用户级：`~/.codebuddy/skills/wx-oncall/`
+- CodeBuddy 项目级：`<项目>/.codebuddy/skills/wx-oncall/`
 - 其它 agent：放到它读取的 skills 目录，或直接把 `SKILL.md` 交给它读。
 
 安装后，对 agent 说"**初始化微信值守**"或"**开始监控**"，它会自动读 `SKILL.md` 走首次初始化。
@@ -36,7 +36,7 @@
 ## 结构
 
 ```
-wechat-watch/
+wx-oncall/
 ├── SKILL.md              # agent 操作手册（入口）
 ├── README.md
 ├── references/

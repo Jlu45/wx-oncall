@@ -1,5 +1,5 @@
 ---
-name: wechat-watch
+name: wx-oncall
 description: 用户说"开始监控/盯一会儿"或"初始化微信值守"时使用。先走「首次初始化」(浏览器登录手机厂商云查找设备、测微信截图、扫会话定重点目标)，再用 wxtool.py 截图/滑动 Windows 微信、由 agent 视觉读图自主判读消息；urgent 事件用浏览器自动化点云服务响铃按钮叫醒用户。CronCreate 定时唤醒、随机低频间隔，用户手动喊停。
 allowed-tools: Bash, Read, Write, Edit, Glob, Grep, WebFetch, WebSearch, ToolSearch, DeferExecuteTool
 ---
