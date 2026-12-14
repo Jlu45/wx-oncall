@@ -56,7 +56,7 @@ Windows 10/11, Windows WeChat 4.x (logged in), Python 3.10+, and an agent with i
 ## Usage
 
 1. Put this repo in your agent's skills directory and run `pip install -r requirements.txt` in the repo.
-2. Say anything like "start WeChat watch" when leaving; the skill triggers automatically and guides first-time setup, including your manual cloud login, checking the device ring control, and testing WeChat screenshots.
+2. Say “start WeChat watch” to begin setup. Prefer an external browser such as Edge or Chrome that the scheduled task can access. On a trusted personal computer, consider saving the password in the browser’s password manager at first sign-in. The device finder may still require verification.
 3. Say "I'm back" to stop and receive reply drafts.
 
 See [SKILL.md](SKILL.md) and `references/` for details.
