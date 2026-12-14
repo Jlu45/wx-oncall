@@ -14,7 +14,7 @@
      · 过滤后剩下且命中(未读/红点/@)的【必做】点开看内容再判断: `click` → `shot --region chat` 读最近几条具体内容 → 基于【内容】定级(urgent/important/normal/noise)并写明 why, 不要只看预览; "@所有人/@我但无关紧要"判 noise 不记不提醒; 重要的人发闲聊判 noise, 不重要的人发紧急事判 urgent。读完点"文件传输助手"等无关会话再离开。
      · 若弹出需要键盘的安全验证 → 记 kind=window 事件, 不要尝试绕过。
      · 用 `wxtool.py state --add-event '<JSON>'` 追加事件(含 t/name/kind/why/summary), 命令自带 (name,summary) 去重; 表情、时间戳变化不算新消息。
-     · 【通知】若本轮有 urgent 事件, 按 SKILL.md「通知」用浏览器自动化点云服务响铃按钮(语义定位非坐标)。失败则依次降级: ①再试一次(确认登录态)②本地蜂鸣 `wxtool.py alarm --seconds 60`(仅用户在电脑旁时有效)③记 kind=window 事件说明"通知失败原因", 绝不假装成功。
+     · 【通知】若本轮有 urgent 事件, 按 SKILL.md「通知」用浏览器自动化点云服务响铃按钮(语义定位非坐标)。「等待播放」只记录为待播放，不重复触发，不能报告已响铃。失败则依次降级: ①明确未提交时核对登录态再试一次②本地蜂鸣 `wxtool.py alarm --seconds 60`(仅用户在电脑旁时有效)③记 kind=window 事件说明"通知失败原因", 绝不假装成功。
    - `state==UNCHANGED` → 不 sweep。
    - 扫描与处理【全部成功】后: `wxtool.py check --ack <pending_token> --partial` 确认本轮(失败/提前结束都不要确认, 待处理标记会保留供下轮重试)。
 
