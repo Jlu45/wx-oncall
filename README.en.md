@@ -7,7 +7,7 @@
 ## Features
 
 - **Read-only**: only screenshots, scrolls the chat list and opens chats to view; never types or sends.
-- **Importance judgment (relationship × content)**: the agent reads screenshots and judges importance by combining *who* sent it with *what was said* — neither sender identity alone nor a single line of text. See the design below.
+- **Importance judgment (relationship × content)**: the agent reads screenshots and judges importance by combining *who* sent it with *what was said* — neither sender identity alone nor a single line of text. Thresholds can be adjusted at any time.
 - **Auto sweep**: cheap change pre-check, then automatic scrolling and per-screen capture to cover off-screen chats.
 - **Graded alerts**: `urgent` rings your phone (or watch, earbuds, any connected device) via the vendor's "Find device" cloud service (even when silenced); other levels are only logged, never ring.
 - **Low frequency, risk-aware**: randomized intervals, daily cap, yields when you use the PC, stops at security checks.
@@ -28,6 +28,26 @@ Core principle: **identity decides *whether to look*, content decides *whether t
 | Other contact | urgent / important → ring to alert | noise → ignored |
 
 Group messages are ignored by default unless `@me`/`@all` or the group is on the watch list — and the group and content still decide the grade per the table above.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[Scheduler wakes up] --> B{Time to check?}
+    B -- No --> A
+    B -- Yes --> C[wxtool check<br/>cheap change detection]
+    C -- No change --> A
+    C -- Changed --> D[sweep screenshots + agent reads<br/>relationship × content grading]
+    D --> E[Open chat, read body, finalize grade]
+    E -- urgent --> F[Browser rings cloud device to alert you]
+    E -- needs a reply --> G[Log event + draft reply]
+    E -- other --> H[Log event only]
+    F --> A
+    G --> A
+    H --> A
+```
+
+Say "I'm back" → stop scheduling → receive messages that involved you and their reply drafts.
 
 ## Requirements
 
