@@ -167,7 +167,7 @@ def badges(img):
         if 30 <= m.sum() <= 800: res.append(dict(x=int(xs[m].mean()) + x0, y=int((gg[0] + gg[-1]) / 2) + y0, px=int(m.sum())))
     return res
 
-def cleanup_shots():
+def cleanup_shots(protected=()):
     """清理截图: 删掉超过 shots_max_age_h 小时的, 以及按修改时间排序超出 shots_keep 张的。返回 (删除数, 剩余数)。"""
     now = time.time(); max_age = CFG["shots_keep"] and CFG["shots_max_age_h"] * 3600
     files = []
@@ -177,7 +177,7 @@ def cleanup_shots():
     files.sort(reverse=True)
     removed = 0
     for i, (mt, p) in enumerate(files):
-        if i >= CFG["shots_keep"] or now - mt > max_age:
+        if p not in protected and (i >= CFG["shots_keep"] or now - mt > max_age):
             try: os.remove(p); removed += 1
             except Exception: pass
     return removed, len(files) - removed
@@ -300,6 +300,10 @@ def _stabilize_edge(read_hash, scroll, max_probes):
         scroll()
     return False, max_probes
 
+def verify_pointer(h, x, y):
+    if win32gui.GetForegroundWindow() != h or win32gui.GetCursorPos() != (x, y):
+        out(ok=False, state="INPUT_INTERRUPTED", error="前台窗口或鼠标位置改变，已停止操作，请重新扫描")
+
 def c_sweep(a):
     """滑遍整个会话列表并逐屏截图(纯视觉)。
 
@@ -313,6 +317,7 @@ def c_sweep(a):
     b = box(grab(h), "list"); x, y = (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
     focus(h); ax, ay = abs_xy(h, x, y); move_human(ax, ay)
     def wheel(d):
+        verify_pointer(h, ax, ay)
         user32.mouse_event(0x0800, 0, 0, (120 if d == "up" else -120), 0)
     def scroll(direction):
         for _ in range(a.step):
@@ -347,8 +352,8 @@ def c_sweep(a):
         prev = hs
         scroll("down")
     returned_top, return_probes = _stabilize_edge(current_hash, lambda: scroll("up"), max(a.pages, 30))
-    commit(s); removed, left = cleanup_shots()
     paths = [p for _, p in shots]
+    commit(s); removed, left = cleanup_shots(set(paths))
     out(ok=True, state="SWEEP", shots=paths, pages=len(paths), reached_bottom=reached_bottom,
         top_reached=top_reached, returned_top=returned_top, probes=probes, top_probes=top_probes,
         return_probes=return_probes, max_pages=a.pages, removed_old=removed, shots_left=left,
@@ -360,6 +365,7 @@ def c_scroll(a):
     b = box(grab(h), "list"); x, y = (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
     focus(h); ax, ay = abs_xy(h, x, y); move_human(ax, ay)
     for _ in range(a.n):
+        verify_pointer(h, ax, ay)
         user32.mouse_event(0x0800, 0, 0, (120 if a.dir == "up" else -120), 0); time.sleep(random.uniform(0.15, 0.4))
     commit(s); out(scrolled=a.dir, n=a.n, tip="滚动后请 shot --region list 重新看图")
 
@@ -369,6 +375,7 @@ def c_click(a):
         out(ok=False, error="拒绝: 只允许点击会话列表区或左侧栏; 聊天区/输入框禁止点击")
     s = guard_interact(); focus(h)
     ax, ay = abs_xy(h, a.x + random.randint(-3, 3), a.y + random.randint(-2, 2)); move_human(ax, ay)
+    verify_pointer(h, ax, ay)
     user32.mouse_event(0x0002, 0, 0, 0, 0); time.sleep(random.uniform(0.05, 0.12)); user32.mouse_event(0x0004, 0, 0, 0, 0)
     commit(s); out(clicked=[a.x, a.y], tip="点击后请 shot 查看聊天内容; 看完请点'文件传输助手'或其他无关会话以避免长期停留在导师会话")
 
@@ -390,7 +397,11 @@ def c_status(a):
     h = find_hwnd(); s = load(); w = load_watch()
     lb = w.get("last_beat")
     age = int(time.time() - lb) if lb else None
-    out(window=bool(h), minimized=bool(h and win32gui.IsIconic(h)), idle_s=int(idle_seconds()),
+    ack = s.get("last_sweep_ack")
+    sweep_age = int(time.time() - ack) if ack else None
+    out(last_sweep_age_s=sweep_age, sweep_pending=bool(s.get("pending_hash")),
+        sweep_due=sweep_age is None or sweep_age >= CFG["full_sweep_interval_s"],
+        window=bool(h), minimized=bool(h and win32gui.IsIconic(h)), idle_s=int(idle_seconds()),
         today_interactions=s.get("count", 0) if s.get("day") == str(datetime.date.today()) else 0,
         cap=CFG["daily_cap"], watch_active=w.get("active", False), last_beat_age_s=age,
         beat_stale=(age is not None and age > CFG["beat_stale_s"]))

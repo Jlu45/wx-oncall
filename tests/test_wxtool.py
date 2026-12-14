@@ -133,7 +133,7 @@ class TestSweep(unittest.TestCase):
                      patch.object(wx, "box", return_value=(0, 0, 300, 500)), \
                      patch.object(wx, "focus"), \
                      patch.object(wx, "abs_xy", return_value=(150, 250)), \
-                     patch.object(wx, "move_human"), \
+                     patch.object(wx, "verify_pointer"), patch.object(wx, "move_human"), \
                      patch.object(wx, "commit"), \
                      patch.object(wx, "cleanup_shots", return_value=(0, 0)), \
                      patch.object(wx, "_stabilize_edge", side_effect=stabilizations or [(True, 0), (True, 0)]), \
@@ -279,6 +279,33 @@ class TestOrcaPrecheck(unittest.TestCase):
             self.assertFalse((directory / "orca_poll.lock").exists())
 
 class TestCleanup(unittest.TestCase):
+    def test_long_sweep_survives_until_next_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(wx, "SHOTS", directory):
+            paths = {os.path.join(directory, f"{i}.png") for i in range(55)}
+            for path in paths:
+                Path(path).touch()
+            self.assertEqual(wx.cleanup_shots(paths), (0, 55))
+            self.assertTrue(all(map(os.path.exists, paths)))
+            self.assertEqual(wx.cleanup_shots(), (15, 40))
+
+    def test_pointer_interruption(self):
+        with patch.object(wx, "win32gui") as gui, contextlib.redirect_stdout(io.StringIO()):
+            gui.GetForegroundWindow.return_value = 1
+            gui.GetCursorPos.return_value = (5, 6)
+            wx.verify_pointer(1, 5, 6)
+            with self.assertRaises(SystemExit):
+                wx.verify_pointer(1, 6, 6)
+            with self.assertRaises(SystemExit):
+                wx.verify_pointer(2, 5, 6)
+
+    def test_heartbeat_cannot_mask_missing_scan(self):
+        with patch.object(wx, "find_hwnd", return_value=None), patch.object(wx, "idle_seconds", return_value=0), patch.object(wx, "load", return_value={}), patch.object(wx, "load_watch", return_value={"last_beat": time.time()}), contextlib.redirect_stdout(io.StringIO()) as buf, self.assertRaises(SystemExit):
+            wx.c_status(None)
+        result = json.loads(buf.getvalue())
+        self.assertFalse(result["beat_stale"])
+        self.assertTrue(result["sweep_due"])
+        self.assertIsNone(result["last_sweep_age_s"])
+
     def test_removes_old_and_excess(self):
         old_shots, old_keep = wx.SHOTS, wx.CFG["shots_keep"]
         try:
