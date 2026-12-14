@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """纯函数单元测试: 不启动微信、不做鼠标操作。运行: python -m unittest discover -s tests"""
 import json, os, sys, tempfile, time, unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import wxtool as wx
@@ -41,6 +42,36 @@ class TestBox(unittest.TestCase):
         img = Image.new("RGB", (500, 300))
         x0, y0, x1, y1 = wx.box(img, "list")
         self.assertEqual((x0, y0, x1, y1), (84, 90, 385, 300))
+
+class TestRestore(unittest.TestCase):
+    @patch.object(wx.time, "sleep")
+    @patch.object(wx, "guard_interact")
+    @patch.object(wx, "idle_seconds", return_value=60)
+    @patch.object(wx.win32gui, "ShowWindow")
+    @patch.object(wx.win32gui, "IsIconic", side_effect=[True, False])
+    def test_restores_minimized_window_when_idle(self, iconic, show, idle, guard, sleep):
+        self.assertTrue(wx.restore_minimized(123))
+        show.assert_called_once_with(123, wx.win32con.SW_RESTORE)
+        guard.assert_called_once()
+
+    @patch.object(wx, "idle_seconds", return_value=3)
+    @patch.object(wx.win32gui, "ShowWindow")
+    @patch.object(wx.win32gui, "IsIconic", return_value=True)
+    def test_does_not_restore_while_user_is_active(self, iconic, show, idle):
+        with self.assertRaises(SystemExit) as result:
+            wx.restore_minimized(123)
+        self.assertEqual(result.exception.code, 1)
+        show.assert_not_called()
+
+    @patch.object(wx.time, "sleep")
+    @patch.object(wx, "guard_interact")
+    @patch.object(wx, "idle_seconds", return_value=60)
+    @patch.object(wx.win32gui, "ShowWindow")
+    @patch.object(wx.win32gui, "IsIconic", return_value=True)
+    def test_failed_restore_reports_failure(self, iconic, show, idle, guard, sleep):
+        with self.assertRaises(SystemExit) as result:
+            wx.restore_minimized(123)
+        self.assertEqual(result.exception.code, 1)
 
 class TestAtomicIO(unittest.TestCase):
     def test_roundtrip_and_no_tmp_left(self):

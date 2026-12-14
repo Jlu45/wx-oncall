@@ -8,7 +8,7 @@
    - 若 当前时间 < `next_due`: 本轮跳过, 不 check 不 sweep 不碰微信, 输出"心跳, 未到检查时间", 返回。
 
 2. 到检查时间: 先 `python "<skill-dir>/scripts/wxtool.py" config --show` 读最新判读配置, 再 `python "<skill-dir>/scripts/wxtool.py" check`。
-   - `NO_WINDOW`/`MINIMIZED` 连续两轮 → `wxtool.py restore`; 仍失败 → 用 `state --add-event` 记 kind=window 事件。
+   - `check` 会在用户空闲且符合交互限制时自动尝试恢复最小化窗口。若返回 `MINIMIZED`、用户正在使用或其他恢复失败, 保留待处理标记, 稍后重试, 不要将本轮标记为已完成; 持续失败记 kind=window 事件。`NO_WINDOW` 表示找不到微信窗口, 不要假装恢复成功。
    - `state==CHANGED` → `wxtool.py sweep --pages 4 --step 3`, 用视觉逐张读截图:
      · 对每条有变化/未读的会话, 先按配置过滤群(优先级见 SKILL.md「判读配置」): ignore_groups 命中→跳过; focus_people→保留; focus_groups→保留(全记); at_groups→仅@我/@所有人时保留; 其他群按 group_policy(none→跳过 / at_only→仅@ / all→保留)。
      · 过滤后剩下且命中(未读/红点/@)的【必做】点开看内容再判断: `click` → `shot --region chat` 读最近几条具体内容 → 基于【内容】定级(urgent/important/normal/noise)并写明 why, 不要只看预览; "@所有人/@我但无关紧要"判 noise 不记不提醒; 重要的人发闲聊判 noise, 不重要的人发紧急事判 urgent。读完点"文件传输助手"等无关会话再离开。

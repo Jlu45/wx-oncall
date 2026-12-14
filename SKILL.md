@@ -40,7 +40,7 @@ python "<skill-dir>/scripts/wxtool.py" purge                        # 清空截�
 python "<skill-dir>/scripts/watch_daemon.py" --cmd "你的调用命令 %PROMPT%"  # 可选通用调度辅助(不绑定 agent)
 ```
 
-截图走 PrintWindow,被其他窗口遮挡也能截,**最小化截不到**。截图自动清理:最多保留最近 40 张且不超过 24 小时。`watch_daemon.py` 是可选的通用调度辅助(需 `--cmd` 提供你自己的调用命令),用你自己的调度机制时可完全不用。
+截图走 PrintWindow,被其他窗口遮挡也能截,最小化时无法截图。`check` 在电脑空闲且符合交互限制时会尝试恢复最小化的微信窗口;失败或用户正在操作时保留待处理状态、稍后重试。截图自动清理:最多保留最近 40 张且不超过 24 小时。`watch_daemon.py` 是可选的通用调度辅助(需 `--cmd` 提供你自己的调用命令),用你自己的调度机制时可完全不用。
 
 ## 值守循环(精简版,细节见 reference)
 
@@ -48,7 +48,7 @@ python "<skill-dir>/scripts/watch_daemon.py" --cmd "你的调用命令 %PROMPT%"
 while active(由你选定的调度机制唤醒,每轮结束退出):
   config --show                         # 每次判读前读最新配置
   check
-  NO_WINDOW/MINIMIZED 连续2轮 → restore,仍失败记 kind=window 事件
+  NO_WINDOW/MINIMIZED → 保留待处理状态并重试,持续失败记 kind=window 事件
   if state==CHANGED:
      sweep --pages 4 --step 3 → 逐张视觉读图
      按配置过滤群 → 命中(未读/红点/@)的【必做】click + shot --region chat 看内容再定级
@@ -80,7 +80,7 @@ while active(由你选定的调度机制唤醒,每轮结束退出):
 
 ## 已知限制与隐私
 
-- 电脑不能睡眠/锁屏;微信不能最小化。值守的存活取决于你用的调度机制(窗口关掉/进程结束/任务过期都会失效)。
+- 电脑睡眠或锁屏时不能可靠值守;最小化的微信会在满足空闲条件时尝试恢复,并非保证成功。值守的存活取决于你用的调度机制(窗口关掉/进程结束/任务过期都会失效)。
 - 列表预览只有最新一条且会截断;红点靠颜色/面积,免打扰灰点检测不到,靠读图补。
 - ⚠️ **agent 读图 = 截图会发送给你所用 agent 对应的大模型服务商**。不接受就别对敏感会话用,并用 `config --add ignore_groups` 屏蔽。
 - 判断可能误判,**请勿作为唯一的关键事务保障**。

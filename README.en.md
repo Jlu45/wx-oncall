@@ -51,7 +51,7 @@ An alert and a reply draft can both result from the same message. Say "I'm back"
 
 ## Requirements
 
-Windows 10/11, Windows WeChat 4.x (logged in and not minimized), Python 3.10+, and an agent with image understanding, browser automation, and scheduling or background execution. Ringing also requires a supported device, vendor cloud account, and valid login.
+Windows 10/11, Windows WeChat 4.x (logged in), Python 3.10+, and an agent with image understanding, browser automation, and scheduling or background execution. Ringing also requires a supported device, vendor cloud account, and valid login.
 
 ## Usage
 
@@ -66,7 +66,7 @@ See [SKILL.md](SKILL.md) and `references/` for details.
 - Screenshots are created locally and auto-purged; config and state files are git-ignored. Event summaries and reply drafts may be stored in local state.
 - ⚠️ Reading screenshots means their content goes to the agent's model provider. You can ignore selected groups in config, but screenshots may still contain other visible chats.
 - Ringing only clicks the cloud button; no chat content is sent; passwords and verification codes are not intentionally written to logs or config. The browser may retain login state.
-- Windows WeChat 4.x only; monitoring cannot work normally while the PC sleeps or locks, WeChat is minimized, or scheduling stops; checks run roughly every 5–8 minutes and can be delayed or miss messages; judgment can misjudge — don't rely on it for critical matters.
+- Windows WeChat 4.x only; monitoring is unreliable while the PC sleeps or locks, or if scheduling stops. A minimized WeChat window is restored when possible after the PC becomes idle. Checks run roughly every 5–8 minutes and can be delayed or miss messages; judgment can misjudge — don't rely on it for critical matters.
 
 ## Disclaimer
 

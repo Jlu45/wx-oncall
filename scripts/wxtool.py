@@ -171,6 +171,23 @@ def move_human(x, y):
         time.sleep(random.uniform(0.008, 0.02))
     user32.SetCursorPos(x, y); time.sleep(random.uniform(0.08, 0.2))
 
+def restore_minimized(h):
+    """空闲且符合交互限制时恢复窗口; 失败时保留明确状态以便重试。"""
+    if not win32gui.IsIconic(h):
+        return False
+    idle = idle_seconds()
+    if idle < CFG["idle_required_s"]:
+        out(ok=False, state="MINIMIZED", error="微信窗口最小化; 用户正在使用电脑, 稍后重试", idle=int(idle))
+    guard_interact()
+    try:
+        win32gui.ShowWindow(h, win32con.SW_RESTORE)
+        time.sleep(0.5)
+        if win32gui.IsIconic(h):
+            out(ok=False, state="MINIMIZED", error="微信窗口恢复失败, 稍后重试")
+    except Exception as e:
+        out(ok=False, state="MINIMIZED", error=f"微信窗口恢复失败: {e}")
+    return True
+
 # ---------------- 命令 ----------------
 def c_shot(a):
     h = need_window(); img = grab(h)
@@ -188,19 +205,19 @@ def c_check(a):
     """廉价变化检测: 不需要 agent 看图。list 区域哈希 + 红点。"""
     h = find_hwnd()
     if not h: out(ok=False, state="NO_WINDOW", error="找不到微信窗口")
-    if win32gui.IsIconic(h): out(ok=False, state="MINIMIZED", error="微信窗口最小化, 无法读取; 请提醒用户或 restore")
+    restored = restore_minimized(h)
     img = grab(h); bd = badges(img)
     sm = img.crop(box(img, "list")).convert("L").resize((75, 150))
     arr = np.array(sm) // 24            # 量化, 抗抗锯齿抖动
     hs = hashlib.md5(arr.tobytes()).hexdigest()
     s = load(); old = s.get("list_hash"); s["list_hash"] = hs; save(s)
-    out(state="CHANGED" if old != hs else "UNCHANGED", first=old is None, badges=bd, badge_count=len(bd),
+    out(state="CHANGED" if old != hs else "UNCHANGED", first=old is None, restored=restored, badges=bd, badge_count=len(bd),
         hint="CHANGED 或 badge_count>0 时请调用 shot --region list 让 agent 看图")
 
 def c_restore(a):
     h = need_window(allow_min=True)
-    if win32gui.IsIconic(h): win32gui.ShowWindow(h, win32con.SW_RESTORE)
-    out(restored=True)
+    restored = restore_minimized(h)
+    out(ok=True, restored=restored, state="READY")
 
 def c_sweep(a):
     """自动滑遍整个会话列表并逐屏截图(纯视觉):
