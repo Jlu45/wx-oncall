@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """纯函数单元测试: 不启动微信、不做鼠标操作。运行: python -m unittest discover -s tests"""
-import contextlib, io, json, os, sys, tempfile, time, unittest
+import contextlib, io, json, os, sys, tempfile, threading, time, unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import wxtool as wx
+import orca_precheck as pre
 from PIL import Image, ImageDraw
 
 def dot_image(bg, dot):
@@ -110,7 +112,7 @@ def marker_img(v):
     return im
 
 class TestSweep(unittest.TestCase):
-    def run_sweep(self, images, pages):
+    def run_sweep(self, images, pages, stabilizations=None):
         # c_sweep 先用一次 grab 取列表框, 再进入每屏循环; 前面补一张占位图抵消这次调用
         images = [marker_img(0)] + images
         calls = {"grab": 0, "wheel": 0}
@@ -134,6 +136,7 @@ class TestSweep(unittest.TestCase):
                      patch.object(wx, "move_human"), \
                      patch.object(wx, "commit"), \
                      patch.object(wx, "cleanup_shots", return_value=(0, 0)), \
+                     patch.object(wx, "_stabilize_edge", side_effect=stabilizations or [(True, 0), (True, 0)]), \
                      patch.object(wx, "user32", fake_user32), \
                      patch.object(wx.time, "sleep"), \
                      contextlib.redirect_stdout(output), self.assertRaises(SystemExit):
@@ -155,6 +158,41 @@ class TestSweep(unittest.TestCase):
         self.assertEqual(result["pages"], 2)          # 重复的没存, 变化的新存一屏
         self.assertTrue(result["reached_bottom"])
 
+    def test_page_budget_exhaustion_is_not_reported_as_bottom(self):
+        images = [marker_img(10 + i * 35) for i in range(6)]
+        result, _ = self.run_sweep(images, pages=3)
+        self.assertFalse(result["reached_bottom"])
+        self.assertIn("增大 --pages", result["tip"])
+
+    def test_unconfirmed_top_stops_before_scan(self):
+        result, calls = self.run_sweep([], pages=60, stabilizations=[(False, 60)])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["state"], "SWEEP_TOP_UNREACHED")
+        self.assertFalse(result["reached_bottom"])
+        self.assertEqual(calls["grab"], 1)            # 只有取列表框的那次, 没有开始截图
+
+    def test_top_search_covers_more_than_fifteen_scrolls(self):
+        pos = {"index": 25, "scrolls": 0}
+        def read():
+            return pos["index"]
+        def scroll():
+            pos["scrolls"] += 1
+            if pos["index"] > 0:
+                pos["index"] -= 1
+        reached, probes = wx._stabilize_edge(read, scroll, 35)
+        self.assertTrue(reached)
+        self.assertGreater(pos["scrolls"], 15)
+        self.assertEqual(probes, 28)
+
+    def test_edge_search_reports_budget_exhaustion(self):
+        counter = {"value": 0}
+        def read():
+            counter["value"] += 1
+            return counter["value"]
+        reached, probes = wx._stabilize_edge(read, lambda: None, 5)
+        self.assertFalse(reached)
+        self.assertEqual(probes, 5)
+
     def test_release_removes_lock_and_marker(self):
         with tempfile.TemporaryDirectory() as d:
             for name in ("orca_poll.lock", "orca_sweep_pending"):
@@ -165,6 +203,17 @@ class TestSweep(unittest.TestCase):
             result = json.loads(output.getvalue())
             self.assertEqual(set(result["removed"]), {"orca_poll.lock", "orca_sweep_pending"})
             self.assertFalse(os.path.exists(os.path.join(d, "orca_poll.lock")))
+
+    def test_release_reports_undeleted_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "orca_poll.lock"), "w").close()
+            output = io.StringIO()
+            with patch.object(wx, "D", d), patch.object(wx.os, "remove", side_effect=PermissionError("locked")), \
+                 contextlib.redirect_stdout(output), self.assertRaises(SystemExit):
+                wx.c_release(SimpleNamespace())
+            result = json.loads(output.getvalue())
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["failed"][0]["name"], "orca_poll.lock")
 
 class TestAtomicIO(unittest.TestCase):
     def test_roundtrip_and_no_tmp_left(self):
@@ -177,6 +226,57 @@ class TestAtomicIO(unittest.TestCase):
 
     def test_load_missing_returns_empty(self):
         self.assertEqual(wx.load(os.path.join(tempfile.gettempdir(), "no_such_wx_state.json")), {})
+
+    def test_cross_process_lock_prevents_lost_updates(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "shared.json")
+            wx.atomic_dump(p, {"count": 0})
+            def worker():
+                for _ in range(30):
+                    with wx.file_lock(p):
+                        data = wx.load(p)
+                        time.sleep(0.001)
+                        wx.atomic_dump(p, {"count": data["count"] + 1})
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for thread in threads: thread.start()
+            for thread in threads: thread.join()
+            self.assertEqual(wx.load(p)["count"], 60)
+
+class TestOrcaPrecheck(unittest.TestCase):
+    def test_eligible_run_preserves_old_heartbeat_and_takes_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            (directory / "watch_state.json").write_text(json.dumps({"active": True, "next_due": 99}), encoding="utf-8")
+            status = SimpleNamespace(returncode=0, stdout='{"idle_s": 90}')
+            with patch.object(pre, "directory", directory), patch.object(pre, "beat") as beat, \
+                 patch.object(pre.time, "time", return_value=100), patch.object(pre.subprocess, "run", return_value=status):
+                pre.main()                              # 放行时正常返回, 不抛 SystemExit
+            beat.assert_not_called()
+            self.assertEqual((directory / "orca_poll.lock").read_text(encoding="utf-8"), "100")
+
+    def test_future_due_run_refreshes_heartbeat_and_skips(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            (directory / "watch_state.json").write_text(json.dumps({"active": True, "next_due": 101}), encoding="utf-8")
+            with patch.object(pre, "directory", directory), patch.object(pre, "beat") as beat, \
+                 patch.object(pre.time, "time", return_value=100):
+                with self.assertRaises(SystemExit) as result:
+                    pre.main()
+            self.assertEqual(result.exception.code, 1)
+            beat.assert_called_once()
+
+    def test_active_user_skip_refreshes_heartbeat(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            (directory / "watch_state.json").write_text(json.dumps({"active": True, "next_due": 0}), encoding="utf-8")
+            status = SimpleNamespace(returncode=0, stdout='{"idle_s": 3}')
+            with patch.object(pre, "directory", directory), patch.object(pre, "beat") as beat, \
+                 patch.object(pre.time, "time", return_value=100), patch.object(pre.subprocess, "run", return_value=status):
+                with self.assertRaises(SystemExit) as result:
+                    pre.main()
+            self.assertEqual(result.exception.code, 1)
+            beat.assert_called_once()
+            self.assertFalse((directory / "orca_poll.lock").exists())
 
 class TestCleanup(unittest.TestCase):
     def test_removes_old_and_excess(self):

@@ -7,12 +7,12 @@ agent 自己看截图、自己判断；本工具只负责:
 安全护栏: 永不输入文字/按键; 点击只允许会话列表区和左侧栏; 有间隔/每日上限/用户空闲检查。
 所有坐标均为【微信窗口内相对坐标】(与 shot 输出的截图像素一致)。
 """
-import argparse, ctypes, ctypes.wintypes as wt, datetime, hashlib, json, os, random, sys, threading, time
+import argparse, contextlib, ctypes, ctypes.wintypes as wt, datetime, hashlib, json, msvcrt, os, random, sys, tempfile, threading, time
 import win32gui, win32ui, win32con, winsound
 from PIL import Image
 import numpy as np
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # 关键：声明 DPI aware，否则 PrintWindow 按 150% 缩放截窗口，导致右侧内容被截断、坐标错位
 try: ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -26,6 +26,7 @@ STATE = os.path.join(D, "wxtool_state.json")
 WATCH_STATE = os.path.join(D, "watch_state.json")
 WATCH_CFG = os.path.join(D, "watch_config.json")
 CFG = dict(daily_cap=60, min_gap_s=15, idle_required_s=45, full_sweep_interval_s=1800,
+           beat_stale_s=900,
            list_box=(84, 90, 385, None),      # x0,y0,x1,y1(None=窗口底), 会话列表(默认值, 可用 calibrate 校准)
            sidebar_box=(0, 90, 84, None),     # 左侧图标栏
            red_ratio=1.55, red_min=110,       # 红点检测: R > G*ratio 且 R > B*ratio 且 R > min (自适应明暗主题)
@@ -41,15 +42,43 @@ def out(**k):
     print(json.dumps(k, ensure_ascii=False)); sys.exit(0 if k.get("ok", True) else 1)
 
 def atomic_dump(path, obj, indent=2):
-    """写临时文件 -> fsync -> os.replace, 避免崩溃留下半个 JSON。"""
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=indent)
-        f.flush(); os.fsync(f.fileno())
-    os.replace(tmp, path)
+    """写唯一临时文件 -> fsync -> os.replace, 避免崩溃或并发写入留下半个 JSON。"""
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=indent)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        try: os.remove(tmp)
+        except FileNotFoundError: pass
+
+@contextlib.contextmanager
+def file_lock(path, timeout=5):
+    """同一状态文件的跨进程读改写锁; 进程退出时 Windows 会自动释放字节锁。"""
+    lock_path = path + ".update.lock"
+    f = open(lock_path, "a+b")
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                f.seek(0); msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline: raise TimeoutError(f"等待状态锁超时: {lock_path}")
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            f.seek(0); msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        f.close()
 
 def load(path=STATE):
-    try: return json.load(open(path, encoding="utf-8"))
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
     except Exception: return {}
 
 def save(s, path=STATE):
@@ -57,13 +86,17 @@ def save(s, path=STATE):
 
 # watch_state / watch_config 的原子读写(agent 优先用 state/config 命令改, 不要直接 Write)
 def load_watch():
-    try: return json.load(open(WATCH_STATE, encoding="utf-8"))
+    try:
+        with open(WATCH_STATE, encoding="utf-8") as f:
+            return json.load(f)
     except Exception: return {}
 
 def save_watch(s): atomic_dump(WATCH_STATE, s)
 
 def load_watch_cfg():
-    try: return json.load(open(WATCH_CFG, encoding="utf-8"))
+    try:
+        with open(WATCH_CFG, encoding="utf-8") as f:
+            return json.load(f)
     except Exception: return dict(focus_people=[], focus_groups=[], ignore_groups=[], at_groups=[], group_policy="at_only", notes="")
 
 def save_watch_cfg(c): atomic_dump(WATCH_CFG, c)
@@ -244,6 +277,29 @@ def c_restore(a):
     restored = restore_minimized(h)
     out(ok=True, restored=restored, state="READY")
 
+def _list_hash(img):
+    """量化列表画面, 吸收抗锯齿/主题微小抖动; check 与 sweep 共用。"""
+    sm = np.array(img.convert("L").resize((75, 150))) // 24
+    return hashlib.md5(sm.tobytes()).hexdigest()
+
+def _stabilize_edge(read_hash, scroll, max_probes):
+    """持续向列表边缘滚动, 直到连续两次滚动后画面都不再变化。
+
+    固定次数滚轮无法保证长列表已经到顶; 每次探测都实际发出滚动, 避免把滚动动画
+    中的两帧相同误当成边缘。返回 (是否到达, 探测次数)。
+    """
+    prev, same = None, 0
+    for probes in range(1, max_probes + 1):
+        hs = read_hash()
+        if prev is not None and hs == prev:
+            same += 1
+            if same >= 2: return True, probes
+        else:
+            same = 0
+        prev = hs
+        scroll()
+    return False, max_probes
+
 def c_sweep(a):
     """滑遍整个会话列表并逐屏截图(纯视觉)。
 
@@ -251,18 +307,33 @@ def c_sweep(a):
     必须真的滑到列表底部才能确认。做法: 先滚到顶 -> 每屏存一张 list 截图 -> 下滚
     -> 【连续两屏哈希不变才算到底】(单屏不变可能是滚动动画, 避免提前停) -> 滚回顶。
     只保存内容真正变化的屏, 避免长列表产生几十张重复截图拖慢 agent 读图。"""
+    if a.pages < 3 or a.step < 1:
+        out(ok=False, error="pages 至少为 3, step 至少为 1")
     h = need_window(); s = guard_interact(force=a.force)
     b = box(grab(h), "list"); x, y = (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
     focus(h); ax, ay = abs_xy(h, x, y); move_human(ax, ay)
     def wheel(d):
         user32.mouse_event(0x0800, 0, 0, (120 if d == "up" else -120), 0)
-    for _ in range(15): wheel("up"); time.sleep(0.1)   # 先回到列表顶部
-    time.sleep(0.35)
-    shots, prev, stable, reached_bottom = [], None, 0, False
-    for _ in range(a.pages):
+    def scroll(direction):
+        for _ in range(a.step):
+            wheel(direction); time.sleep(0.1)
+        time.sleep(0.3)
+    def current_hash():
+        img = grab(h)
+        return _list_hash(img.crop(box(img, "list")))
+
+    # 先真正滚到顶部并验证稳定, 不能假设固定 15 格足够覆盖长列表。
+    top_reached, top_probes = _stabilize_edge(current_hash, lambda: scroll("up"), max(a.pages, 30))
+    if not top_reached:
+        commit(s); removed, left = cleanup_shots()
+        out(ok=False, state="SWEEP_TOP_UNREACHED", reached_bottom=False, top_reached=False,
+            probes=top_probes, removed_old=removed, shots_left=left,
+            error="在页数预算内未能确认列表顶部; 请增大 --pages 后重试")
+
+    shots, prev, stable, reached_bottom, probes = [], None, 0, False, 0
+    for probes in range(1, a.pages + 1):
         img = grab(h); crop = img.crop(box(img, "list"))
-        sm = np.array(crop.convert("L").resize((75, 150))) // 24   # 量化, 抗抖动
-        hs = hashlib.md5(sm.tobytes()).hexdigest()
+        hs = _list_hash(crop)
         if prev is not None and hs == prev:
             stable += 1
             if stable >= 2:                                        # 连续两屏不变=确实到底
@@ -274,14 +345,15 @@ def c_sweep(a):
             p = os.path.join(SHOTS, f"sweep_{datetime.datetime.now():%H%M%S}_{len(shots):02d}.png")
             crop.save(p); shots.append((hs, p))
         prev = hs
-        for _ in range(a.step): wheel("down"); time.sleep(0.1)
-        time.sleep(0.3)
-    for _ in range(15): wheel("up"); time.sleep(0.1)   # 看完滚回顶部
+        scroll("down")
+    returned_top, return_probes = _stabilize_edge(current_hash, lambda: scroll("up"), max(a.pages, 30))
     commit(s); removed, left = cleanup_shots()
     paths = [p for _, p in shots]
     out(ok=True, state="SWEEP", shots=paths, pages=len(paths), reached_bottom=reached_bottom,
-        max_pages=a.pages, removed_old=removed, shots_left=left,
-        tip="agent 逐张读图(视觉); reached_bottom=false 表示未扫到底, 需再扫; 列表已回到顶部")
+        top_reached=top_reached, returned_top=returned_top, probes=probes, top_probes=top_probes,
+        return_probes=return_probes, max_pages=a.pages, removed_old=removed, shots_left=left,
+        tip=("agent 逐张读图(视觉); reached_bottom=false 表示页数预算内未扫到底, 需增大 --pages 后重试; "
+             + ("列表已回到顶部" if returned_top else "未能确认列表已回到顶部")))
 
 def c_scroll(a):
     h = need_window(); s = guard_interact()
@@ -321,7 +393,7 @@ def c_status(a):
     out(window=bool(h), minimized=bool(h and win32gui.IsIconic(h)), idle_s=int(idle_seconds()),
         today_interactions=s.get("count", 0) if s.get("day") == str(datetime.date.today()) else 0,
         cap=CFG["daily_cap"], watch_active=w.get("active", False), last_beat_age_s=age,
-        beat_stale=(age is not None and age > 600))
+        beat_stale=(age is not None and age > CFG["beat_stale_s"]))
 
 # ---------------- 判读策略配置 ----------------
 def c_config(a):
@@ -347,29 +419,44 @@ def c_config(a):
 
 # ---------------- 值守状态(原子写入, agent 优先用本命令而非直接 Write) ----------------
 def c_state(a):
-    s = load_watch()
-    if a.show: out(ok=True, state=s, path=WATCH_STATE)
-    if a.init:
-        s = dict(active=True, start=datetime.datetime.now().isoformat(timespec="seconds"),
-                 job_id="", next_due=0, last_beat=time.time(), events=[])
-        save_watch(s); out(ok=True, state=s, action="init")
-    if a.stop:
-        s["active"] = False; s["last_beat"] = time.time(); save_watch(s); out(ok=True, state=s, action="stop")
-    if a.beat:
-        s["last_beat"] = time.time(); save_watch(s); out(ok=True, last_beat=s["last_beat"])
-    if a.job_id is not None:
-        s["job_id"] = a.job_id; save_watch(s); out(ok=True, job_id=a.job_id)
-    if a.next_due is not None:
-        s["next_due"] = a.next_due; s["last_beat"] = time.time(); save_watch(s); out(ok=True, next_due=a.next_due)
-    if a.add_event:
-        try: ev = json.loads(a.add_event)
-        except Exception as e: out(ok=False, error=f"add_event 不是合法 JSON: {e}")
-        events = s.setdefault("events", [])
-        if not any(x.get("name") == ev.get("name") and x.get("summary") == ev.get("summary") for x in events):
-            events.append(ev); save_watch(s); added = True
-        else: added = False
-        out(ok=True, added=added, event_count=len(events))
-    out(ok=False, error="请给 --show / --init / --stop / --beat / --job-id ID / --next-due N / --add-event JSON")
+    """所有读改写都在同一把跨进程锁内完成, 避免分钟心跳覆盖刚写入的 next_due。"""
+    error = None
+    try:
+        with file_lock(WATCH_STATE):
+            s = load_watch()
+            if a.show:
+                result = dict(ok=True, state=s, path=WATCH_STATE)
+            elif a.init:
+                s = dict(active=True, start=datetime.datetime.now().isoformat(timespec="seconds"),
+                         job_id="", next_due=0, last_beat=time.time(), events=[])
+                save_watch(s); result = dict(ok=True, state=s, action="init")
+            elif a.stop:
+                s["active"] = False; s["last_beat"] = time.time(); save_watch(s)
+                result = dict(ok=True, state=s, action="stop")
+            elif a.beat:
+                s["last_beat"] = time.time(); save_watch(s); result = dict(ok=True, last_beat=s["last_beat"])
+            elif a.job_id is not None:
+                s["job_id"] = a.job_id; save_watch(s); result = dict(ok=True, job_id=a.job_id)
+            elif a.next_due is not None:
+                s["next_due"] = a.next_due; s["last_beat"] = time.time(); save_watch(s)
+                result = dict(ok=True, next_due=a.next_due)
+            elif a.add_event:
+                try: ev = json.loads(a.add_event)
+                except Exception as e: error = f"add_event 不是合法 JSON: {e}"
+                else:
+                    if not isinstance(ev, dict): error = "add_event 必须是 JSON 对象"
+                    else:
+                        events = s.setdefault("events", [])
+                        if not any(x.get("name") == ev.get("name") and x.get("summary") == ev.get("summary") for x in events):
+                            events.append(ev); save_watch(s); added = True
+                        else: added = False
+                        result = dict(ok=True, added=added, event_count=len(events))
+            else:
+                error = "请给 --show / --init / --stop / --beat / --job-id ID / --next-due N / --add-event JSON"
+    except (OSError, TimeoutError) as e:
+        error = f"状态读写失败: {e}"
+    if error: out(ok=False, error=error)
+    out(**result)
 
 # ---------------- 自检 / 校准 / 清理 ----------------
 def c_doctor(a):
@@ -461,13 +548,14 @@ def c_release(a):
 
     每轮值守结束(无论成功/失败/提前结束)都应调用, 否则 orca_poll.lock 会卡住下一轮。
     """
-    removed = []
+    removed, failed = [], []
     for name in ("orca_poll.lock", "orca_sweep_pending"):
         p = os.path.join(D, name)
         if os.path.exists(p):
             try: os.remove(p); removed.append(name)
-            except Exception: pass
-    out(ok=True, removed=removed, tip="已释放调度锁; 失败也要调用, 避免下一轮被锁卡住")
+            except Exception as e: failed.append(dict(name=name, error=str(e)))
+    out(ok=not failed, removed=removed, failed=failed,
+        tip="已释放调度锁" if not failed else "仍有锁文件未删除; 下次运行可能被阻塞, 请查看 failed")
 
 # ---------------- 参数解析 ----------------
 def build_parser():

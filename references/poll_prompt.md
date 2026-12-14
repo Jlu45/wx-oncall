@@ -9,7 +9,7 @@
 
 2. 到检查时间: 先 `python "<skill-dir>/scripts/wxtool.py" config --show` 读最新判读配置, 再 `python "<skill-dir>/scripts/wxtool.py" check`。
    - `check` 会在用户空闲且符合交互限制时恢复最小化窗口、切换前台并验证。若返回 `MINIMIZED`、`FOREGROUND_BLOCKED`、用户正在使用或其他恢复失败, 保留待处理标记, 稍后重试, 不要将本轮标记为已完成; 持续失败记 kind=window 事件。`NO_WINDOW` 表示找不到微信窗口, 不要假装恢复成功。
-   - `state==CHANGED` → `wxtool.py sweep --pages 60 --step 2`, 用视觉逐张读截图。**必须确认输出 `reached_bottom=true`**: 有未读的会话不会自动浮到顶部, 只滑几屏会漏掉列表深处的未读; 若 `reached_bottom=false`, 再次 sweep, 仍失败记 kind=window 事件。
+   - `state==CHANGED` → `wxtool.py sweep --pages 60 --step 2`, 用视觉逐张读截图。**必须确认输出 `top_reached=true`、`returned_top=true`、`reached_bottom=true`**: 有未读的会话不会自动浮到顶部, 只滑几屏会漏掉列表深处的未读。若 `reached_bottom=false`, 增大 `--pages` 后再扫(原样重试仍从顶部开始, 无法跨过页数预算); 仍失败记 kind=window 事件。若 `returned_top=false`, 不要按截图坐标点击, 先用受护栏限制的 `scroll --dir up` 与 `shot --region list` 确认当前位置。
      · 对每条有变化/未读的会话, 先按配置过滤群(优先级见 SKILL.md「判读配置」): ignore_groups 命中→跳过; focus_people→保留; focus_groups→保留(全记); at_groups→仅@我/@所有人时保留; 其他群按 group_policy(none→跳过 / at_only→仅@ / all→保留)。
      · 过滤后剩下且命中(未读/红点/@)的【必做】点开看内容再判断: `click` → `shot --region chat` 读最近几条具体内容 → 基于【内容】定级(urgent/important/normal/noise)并写明 why, 不要只看预览; "@所有人/@我但无关紧要"判 noise 不记不提醒; 重要的人发闲聊判 noise, 不重要的人发紧急事判 urgent。读完点"文件传输助手"等无关会话再离开。
      · 若弹出需要键盘的安全验证 → 记 kind=window 事件, 不要尝试绕过。
@@ -18,7 +18,7 @@
    - `state==UNCHANGED` → 不 sweep。
    - 扫描与处理【全部成功】后: `wxtool.py check --ack <pending_token>` 确认本轮(失败/提前结束都不要确认, 待处理标记会保留供下轮重试)。
 
-3. 无论有无变化, 最后调用 `python "<skill-dir>/scripts/wxtool.py" release` 释放防重入锁与遗留标记(用 Python 删除, 不要用 shell rm, 会被审批策略拦截); 失败/提前结束也要调用。然后更新门控: `python "<skill-dir>/scripts/wxtool.py" state --next-due <当前epoch秒 + 随机整数(300,480)>`
+3. 无论有无变化, 最后调用 `python "<skill-dir>/scripts/wxtool.py" release` 释放防重入锁与遗留标记(用 Python 删除, 不要用 shell rm, 会被审批策略拦截); 失败/提前结束也要调用。只有输出 `ok=true` 才算释放成功; 若 `ok=false`, 按 `failed` 重试并在本轮结果中如实说明。然后更新门控: `python "<skill-dir>/scripts/wxtool.py" state --next-due <当前epoch秒 + 随机整数(300,480)>`
    (当前 epoch 秒可用 `python -c "import time;print(int(time.time()))"` 取; 随机区间按用户偏好, 勿改密)。
 
 4. 响应末尾注明: 值守任务运行中, 下次检查约 5–8 分钟后(随机)。一轮结束即退出, 不要自己 while 循环。

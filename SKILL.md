@@ -41,7 +41,7 @@ python "<skill-dir>/scripts/wxtool.py" release                      # 每轮结�
 python "<skill-dir>/scripts/watch_daemon.py" --cmd "你的调用命令 %PROMPT%"  # 可选通用调度辅助(不绑定 agent)
 ```
 
-截图走 PrintWindow,被其他窗口遮挡也能截,最小化时无法截图。`check` 在电脑空闲且符合交互限制时会恢复最小化的微信窗口、尝试切到前台并验证;若 Windows 拒绝切换或用户正在操作,停止交互并保留待处理状态、稍后重试。**有未读消息的会话不会自动浮到列表顶部**,所以 `sweep` 默认最多扫 60 屏、连续两屏哈希不变才判定到底,只有 `reached_bottom=true` 才能确认已覆盖全部会话;只滑顶部几屏会漏掉深处的未读。`check` 返回 CHANGED 会给出 `pending_token`,扫描处理完成后用 `check --ack <token>` 确认,失败不要确认。截图自动清理:最多保留最近 40 张且不超过 24 小时。`watch_daemon.py` 是可选的通用调度辅助(需 `--cmd` 提供你自己的调用命令),用你自己的调度机制时可完全不用。
+截图走 PrintWindow,被其他窗口遮挡也能截,最小化时无法截图。`check` 在电脑空闲且符合交互限制时会恢复最小化的微信窗口、尝试切到前台并验证;若 Windows 拒绝切换或用户正在操作,停止交互并保留待处理状态、稍后重试。**有未读消息的会话不会自动浮到列表顶部**,所以 `sweep` 默认最多扫 60 屏:先实际滚动并确认到顶,再逐屏下扫,顶部和底部都以连续两次滚动后画面不变为准;只有 `top_reached=true` 且 `returned_top=true`、`reached_bottom=true` 才能确认完整覆盖。`reached_bottom=false` 表示页数预算内没扫完,应增大 `--pages` 再扫,原样重试仍从顶部开始、不会越过预算。只滑顶部几屏会漏掉深处的未读。`check` 返回 CHANGED 会给出 `pending_token`,扫描处理完成后用 `check --ack <token>` 确认,失败不要确认。截图自动清理:最多保留最近 40 张且不超过 24 小时。`watch_daemon.py` 是可选的通用调度辅助(需 `--cmd` 提供你自己的调用命令),用你自己的调度机制时可完全不用。
 
 ## 值守循环(精简版,细节见 reference)
 
@@ -51,14 +51,14 @@ while active(由你选定的调度机制唤醒,每轮结束退出):
   check
   NO_WINDOW/MINIMIZED → 保留待处理状态并重试,持续失败记 kind=window 事件
   if state==CHANGED:
-     sweep --pages 60 --step 2 → 确认 reached_bottom=true,逐张视觉读图(只滑顶部会漏消息)
+     sweep --pages 60 --step 2 → 确认 top_reached=true、reached_bottom=true,逐张视觉读图(只滑顶部会漏消息)
      按配置过滤群 → 命中(未读/红点/@)的【必做】click + shot --region chat 看内容再定级
      "@我/@所有人但内容无关紧要" → noise,不记不提醒
      state --add-event 记事件(含 t/name/kind/why/summary,自带去重)
      urgent → 浏览器点云服务响铃(失败按「通知响铃」降级链)
      读完点"文件传输助手"等无关会话再离开
      check --ack <pending_token>            # 全部处理成功后才确认,失败保留待处理
-  release                                  # 每轮结束释放调度锁(失败也要调用)
+  release                                  # 每轮结束释放调度锁; ok=false 时查看 failed 并重试(失败也要调用)
   state --next-due <now + rand(300,480)>    # 5–8 分钟随机门控
 ```
 
