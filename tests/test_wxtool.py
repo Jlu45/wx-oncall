@@ -34,7 +34,13 @@ class TestBadges(unittest.TestCase):
         # 免打扰灰点: 红通道不占优, 不应被当成红点
         self.assertEqual(wx.badges(dot_image((255, 255, 255), (150, 150, 150))), [])
 
-class TestNavigation(unittest.TestCase):
+class UnlockedCase(unittest.TestCase):
+    def setUp(self):
+        desktop = patch.object(wx, "desktop_state", return_value="unlocked")
+        desktop.start()
+        self.addCleanup(desktop.stop)
+
+class TestNavigation(UnlockedCase):
     def test_sidebar_requires_green_icon_and_separate_red_badge(self):
         img = Image.new("RGB", (500, 600), "white")
         d = ImageDraw.Draw(img)
@@ -60,11 +66,78 @@ class TestNavigation(unittest.TestCase):
 
     def test_cycle_or_stalled(self):
         for values,expected in [([1,2,3,1,2],"CYCLE"),([1,1,1],"STALLED")]:
-            with tempfile.TemporaryDirectory() as d, patch.object(wx,"SHOTS",d), patch.object(wx,"need_window",return_value=1), patch.object(wx,"guard_interact"), patch.object(wx,"focus"), patch.object(wx,"commit"), patch.object(wx,"jump_unread"), patch.object(wx,"sidebar_state",return_value=(True,True)), patch.object(wx,"grab",return_value=Image.new("RGB",(500,600))), patch.object(wx,"_list_hash",side_effect=values), patch.object(wx,"win32gui") as gui, patch.object(wx,"abs_xy",return_value=(225,405)), patch.object(wx.time,"sleep"), contextlib.redirect_stdout(io.StringIO()) as buf, self.assertRaises(SystemExit):
+            with tempfile.TemporaryDirectory() as d, patch.object(wx,"SHOTS",d), patch.object(wx,"need_window",return_value=1), patch.object(wx,"guard_interact"), patch.object(wx,"try_focus",return_value=True), patch.object(wx,"commit"), patch.object(wx,"jump_unread"), patch.object(wx,"sidebar_state",return_value=(True,True)), patch.object(wx,"grab",return_value=Image.new("RGB",(500,600))), patch.object(wx,"_list_hash",side_effect=values), patch.object(wx,"win32gui") as gui, patch.object(wx,"abs_xy",return_value=(225,405)), patch.object(wx.time,"sleep"), contextlib.redirect_stdout(io.StringIO()) as buf, self.assertRaises(SystemExit):
                 gui.GetForegroundWindow.return_value=1
                 gui.IsIconic.return_value=False
                 wx.c_unread(None)
             self.assertEqual(json.loads(buf.getvalue())["state"],expected)
+
+class TestDesktopPreview(unittest.TestCase):
+    def test_locked_ack_denied(self):
+        with patch.object(wx,"desktop_state",return_value="locked"), patch.object(wx,"save") as save, contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            wx.c_check(SimpleNamespace(ack="a"))
+        save.assert_not_called()
+
+    def test_unknown_desktop_no_focus(self):
+        with patch.object(wx,"desktop_state",return_value="unknown"), patch.object(wx,"win32gui") as gui, contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            wx.focus(7)
+        gui.SetForegroundWindow.assert_not_called()
+
+    def test_focus_blocked_routes_to_preview(self):
+        with patch.object(wx,"desktop_state",return_value="unlocked"), patch.object(wx,"try_focus",return_value=False), patch.object(wx,"need_window",return_value=7), patch.object(wx,"guard_interact",return_value={}), patch.object(wx,"preview_list") as preview:
+            wx.c_unread(None)
+        preview.assert_called_once_with(7, {}, "unlocked")
+
+    def run_preview(self, offsets, unlock=False):
+        def frame(y):
+            img = Image.new("RGB",(500,810),"white")
+            d = ImageDraw.Draw(img)
+            d.rectangle((39,134,52,146),fill=(0,195,117))
+            for i in range(-5,9):
+                top = 100 + i*80 + y
+                d.rectangle((98,top,140,top+40),fill=(90+i*12,80,90))
+            return img
+        with contextlib.ExitStack() as stack:
+            def mock(name, **opts):
+                return stack.enter_context(patch.object(wx,name,**opts))
+            mock("desktop_state",side_effect=["locked","locked","unlocked"] if unlock else None,return_value="locked")
+            mock("idle_seconds",return_value=120)
+            mock("find_hwnd",return_value=7)
+            mock("need_window",return_value=7)
+            mock("try_focus",side_effect=AssertionError)
+            mock("jump_unread",side_effect=AssertionError)
+            mock("guard_interact",return_value={"pending_hash":"waiting"})
+            gui=mock("win32gui")
+            gui.GetForegroundWindow.return_value=8
+            gui.IsIconic.return_value=False
+            mock("commit")
+            save=mock("save")
+            mock("grab",side_effect=[frame(y) for y in offsets])
+            wheel=mock("post_list_wheel")
+            stack.enter_context(patch.object(wx.time,"sleep"))
+            stack.enter_context(patch.object(wx,"SHOTS",stack.enter_context(tempfile.TemporaryDirectory())))
+            with contextlib.redirect_stdout(io.StringIO()) as buf, self.assertRaises(SystemExit):
+                wx.c_unread(None)
+            if save.called:
+                self.assertEqual(save.call_args.args[0]["pending_hash"],"waiting")
+            return json.loads(buf.getvalue()), [c.args[-1] for c in wheel.call_args_list]
+
+    def test_partial_scroll_returns_exact_distance(self):
+        result, deltas = self.run_preview([0,300,470,300,0])
+        self.assertEqual(deltas,[480,480,-272,-480])
+        self.assertTrue(result["returned_to_start"])
+        self.assertFalse(result["ack_allowed"])
+        self.assertEqual(result["state"],"PREVIEW_ONLY")
+
+    def test_frozen_capture_not_success(self):
+        result, _ = self.run_preview([0,0,0])
+        self.assertEqual(result["state"],"NO_SCROLL_PROOF")
+        self.assertFalse(result["ok"])
+
+    def test_unlock_stops_wheel(self):
+        result, deltas = self.run_preview([0],unlock=True)
+        self.assertEqual(result["state"],"INPUT_INTERRUPTED")
+        self.assertEqual(deltas,[])
 
 class TestBox(unittest.TestCase):
     def test_in_box(self):
@@ -78,7 +151,7 @@ class TestBox(unittest.TestCase):
         x0, y0, x1, y1 = wx.box(img, "list")
         self.assertEqual((x0, y0, x1, y1), (84, 90, 385, 300))
 
-class TestRestore(unittest.TestCase):
+class TestRestore(UnlockedCase):
     @patch.object(wx, "focus")
     @patch.object(wx.time, "sleep")
     @patch.object(wx, "guard_interact")
@@ -108,7 +181,7 @@ class TestRestore(unittest.TestCase):
             wx.focus(123)
         self.assertEqual(result.exception.code, 1)
 
-class TestPendingCheck(unittest.TestCase):
+class TestPendingCheck(UnlockedCase):
     def test_change_remains_pending_until_successful_ack(self):
         state = {"list_hash": "old", "last_sweep_ack": 1000}
         img = Image.new("RGB", (500, 300), (255, 255, 255))

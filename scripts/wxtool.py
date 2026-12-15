@@ -207,13 +207,38 @@ def in_box(x, y, b): return b[0] <= x < b[2] and b[1] <= y < b[3]
 def abs_xy(h, x, y):
     l, t, _, _ = win32gui.GetWindowRect(h); return l + x, t + y
 
-def focus(h):
+def desktop_state():
+    """WTSINFOEXW Level 1 header, Windows 10/11. Never infer lock from idle time."""
+    api = ctypes.windll.wtsapi32
+    buf, size = ctypes.c_void_p(), wt.DWORD()
+    if not api.WTSQuerySessionInformationW(None, -1, 25, ctypes.byref(buf), ctypes.byref(size)):
+        return "unknown"
+    try:
+        # The level-1 union is aligned on an 8-byte boundary.
+        if size.value < 20 or not buf.value:
+            return "unknown"
+        level, _, session, connection, flag = (wt.DWORD * 5).from_address(buf.value)
+        if level != 1 or connection != 0:
+            return "unknown"
+        return {0: "locked", 1: "unlocked"}.get(flag, "unknown")
+    finally:
+        api.WTSFreeMemory(buf)
+
+def require_unlocked():
+    if desktop_state() != "unlocked":
+        out(ok=False, state="DESKTOP_UNAVAILABLE", error="桌面锁定或状态未知，禁止前台交互")
+
+def try_focus(h):
+    require_unlocked()
     if win32gui.IsIconic(h): win32gui.ShowWindow(h, win32con.SW_RESTORE)
     try: win32gui.SetForegroundWindow(h)
-    except Exception: pass  # Windows 可能拒绝后台进程抢占前台, 下面验证实际结果
+    except Exception: pass
     time.sleep(0.4)
-    if win32gui.GetForegroundWindow() != h:
-        out(ok=False, state="FOREGROUND_BLOCKED", error="Windows 未允许微信切到前台; 请切回微信后重试")
+    return win32gui.GetForegroundWindow() == h
+
+def focus(h):
+    if not try_focus(h):
+        out(ok=False, state="FOREGROUND_BLOCKED", error="Windows 未允许微信切到前台")
 
 def move_human(x, y):
     p = wt.POINT(); user32.GetCursorPos(ctypes.byref(p)); sx, sy = p.x, p.y
@@ -231,6 +256,7 @@ def restore_minimized(h):
     idle = idle_seconds()
     if idle < CFG["idle_required_s"]:
         out(ok=False, state="MINIMIZED", error="微信窗口最小化; 用户正在使用电脑, 稍后重试", idle=int(idle))
+    require_unlocked()
     guard_interact()
     try:
         win32gui.ShowWindow(h, win32con.SW_RESTORE)
@@ -258,6 +284,7 @@ def c_shot(a):
 def c_check(a):
     """廉价变化检测: 不需要 agent 看图。list 区域哈希 + 红点。"""
     if a.ack:
+        require_unlocked()
         s = load()
         if s.get("pending_hash") != a.ack:
             out(ok=False, state="ACK_MISMATCH", error="待处理版本已变化或不存在, 请重新检查")
@@ -269,7 +296,10 @@ def c_check(a):
         out(ok=True, state="ACKNOWLEDGED")
     h = find_hwnd()
     if not h: out(ok=False, state="NO_WINDOW", error="找不到微信窗口")
-    restored = restore_minimized(h)
+    desktop = desktop_state()
+    if desktop != "unlocked" and win32gui.IsIconic(h):
+        out(ok=False, state="MINIMIZED", desktop=desktop, error="桌面不可用，不恢复最小化窗口")
+    restored = restore_minimized(h) if desktop == "unlocked" else False
     img = grab(h); bd = badges(img)
     sm = img.crop(box(img, "list")).convert("L").resize((75, 150))
     arr = np.array(sm) // 24            # 量化, 抗抗锯齿抖动
@@ -277,11 +307,11 @@ def c_check(a):
     s = load(); old = s.get("list_hash")
     periodic = time.time() - s.get("last_scan_ack", s.get("last_sweep_ack", 0)) >= CFG["full_sweep_interval_s"]
     sidebar = sidebar_state(img)[1]
-    if old != hs or periodic or sidebar:
+    if old != hs or periodic or sidebar or desktop == "locked":
         s["pending_hash"] = hs
     s["list_hash"] = hs; pending = s.get("pending_hash"); save(s)
     out(state="CHANGED" if pending else "UNCHANGED", first=old is None, restored=restored, badges=bd, badge_count=len(bd),
-        pending_token=pending, periodic=periodic, sidebar_badge=sidebar,
+        pending_token=pending, desktop=desktop, periodic=periodic, sidebar_badge=sidebar,
         hint="完成扫描和处理后用 check --ack <pending_token> 确认; 失败时不要确认")
 
 def c_restore(a):
@@ -317,10 +347,13 @@ def verify_pointer(h, x, y):
         out(ok=False, state="INPUT_INTERRUPTED", error="前台窗口或鼠标位置改变，已停止操作，请重新扫描")
 
 def background_wheel(h, x, y, ticks):
+    post_list_wheel(h, x, y, 120 * ticks)
+
+def post_list_wheel(h, x, y, delta):
     if win32gui.GetForegroundWindow() == h or win32gui.IsIconic(h):
         out(ok=False, state="INPUT_INTERRUPTED", error="微信已切到前台或被最小化，停止后台扫描")
     sx, sy = abs_xy(h, x, y)
-    win32gui.PostMessage(h, 0x020A, (120 * ticks & 0xffff) << 16,
+    win32gui.PostMessage(h, 0x020A, (delta & 0xffff) << 16,
                          ((sy & 0xffff) << 16) | (sx & 0xffff))
 
 def sidebar_state(img):
@@ -341,17 +374,96 @@ def jump_unread(h):
         time.sleep(.065)
     time.sleep(.75)
 
+def list_motion(before, after, direction):
+    """Match the moving avatar strip. Exclude the fixed footer and timestamps."""
+    a, b = [np.asarray(im.convert("L"), dtype=np.int16)[:-100, 10:72:3] for im in (before, after)]
+    if direction < 0:
+        a, b = b, a
+    height = len(a)
+    error, shift = min((float(np.abs(a[:height-i] - b[i:]).mean()), i)
+                       for i in range(min(420, height // 2 + 40)))
+    return shift if error < 12 else None
+
+def preview_list(h, s, desktop):
+    """Bounded list-only pass. Never focus, click, acknowledge or restore a window."""
+    if desktop not in ("locked", "unlocked"):
+        out(ok=False, state="DESKTOP_UNAVAILABLE")
+    rect = win32gui.GetWindowRect(h)
+    paths, seen = [], set()
+    def check_target():
+        if (desktop_state() != desktop or win32gui.IsIconic(h)
+                or win32gui.GetForegroundWindow() == h or find_hwnd() != h
+                or win32gui.GetWindowRect(h) != rect or idle_seconds() < CFG["idle_required_s"]):
+            out(ok=False, state="INPUT_INTERRUPTED", full_coverage=False, shots=paths)
+    def frame():
+        check_target()
+        img = grab(h)
+        crop = img.crop(box(img, "list"))
+        if not sidebar_state(img)[0] or crop.height < 400 or not capture_has_detail(crop):
+            out(ok=False, state="LAYOUT_UNKNOWN", full_coverage=False, shots=paths)
+        key = _list_hash(crop)
+        if key not in seen:
+            path = os.path.join(SHOTS, f"preview_{time.time_ns()}.png")
+            crop.save(path)
+            paths.append(path)
+            seen.add(key)
+        return crop
+    def move(delta):
+        check_target()
+        post_list_wheel(h, 220, 410, delta)
+        time.sleep(.65)
+        return frame()
+
+    initial = current = frame()
+    commit(s)
+    # At a list boundary a full wheel event may have only partly moved the view.
+    # Estimate actual travel and replay the inverse in native wheel units.
+    travel = []
+    for direction, limit in ((1, 4), (-1, 3)):
+        stride = CFG.get("preview_stride_px", 300)
+        for _ in range(limit):
+            new = move(direction * 480)
+            shift = list_motion(current, new, direction)
+            current = new
+            if shift is None or shift == 0:
+                break
+            travel.append(direction * min(480, round(480 * shift / stride)))
+            if shift < stride - 3:
+                break
+            stride = shift
+        if travel or shift is None:
+            break
+    for delta in reversed(travel):
+        current = move(-delta)
+    returned = _list_hash(current) == _list_hash(initial)
+    check_target()
+    cleanup_shots(set(paths))
+    moved = bool(travel) and len(paths) > 1
+    s["last_preview_result"] = "PREVIEW_ONLY" if moved else "NO_SCROLL_PROOF"
+    if moved:
+        s["last_preview_capture"] = time.time()
+    save(s)
+    out(ok=moved, state=s["last_preview_result"], desktop=desktop, shots=paths,
+        returned_to_start=returned, full_coverage=False, ack_allowed=False,
+        tip="只读列表预览，未核实正文。不要点击、响铃或确认，解锁后复核。")
+
+def c_preview(a):
+    preview_list(need_window(), guard_interact(), desktop_state())
+
 def c_unread(a):
     h = need_window()
     s = guard_interact()
-    focus(h)
+    desktop = desktop_state()
     if getattr(a, "next", False):
+        focus(h)
         if sidebar_state(grab(h)) != (True, True):
             out(ok=False, state="NO_TARGET", error="无法确认聊天图标和未读角标")
         commit(s)
         jump_unread(h)
         c_shot(argparse.Namespace(region="list"))
         return
+    if desktop != "unlocked" or not try_focus(h):
+        return preview_list(h, s, desktop)
     commit(s)
     paths, seen = [], set()
     reason = "LIMIT"
@@ -502,7 +614,10 @@ def c_status(a):
     ack = s.get("last_sweep_ack")
     sweep_age = int(time.time() - ack) if ack else None
     scan = s.get("last_scan_ack", ack)
-    out(last_scan_age_s=int(time.time() - scan) if scan else None, last_sweep_age_s=sweep_age, sweep_pending=bool(s.get("pending_hash")),
+    captured = s.get("last_preview_capture")
+    out(desktop=desktop_state(), last_preview_result=s.get("last_preview_result"),
+        last_preview_capture_age_s=int(time.time()-captured) if captured else None,
+        last_scan_age_s=int(time.time() - scan) if scan else None, last_sweep_age_s=sweep_age, sweep_pending=bool(s.get("pending_hash")),
         sweep_due=sweep_age is None or sweep_age >= CFG["full_sweep_interval_s"],
         window=bool(h), minimized=bool(h and win32gui.IsIconic(h)), idle_s=int(idle_seconds()),
         today_interactions=s.get("count", 0) if s.get("day") == str(datetime.date.today()) else 0,
@@ -678,6 +793,7 @@ def build_parser():
     x = sp.add_parser("check"); x.add_argument("--ack", metavar="TOKEN", help="完成扫描后确认待处理版本"); x.add_argument("--partial", action="store_true", help="仅确认未读跳转和短扫，不更新全量时间"); x.set_defaults(f=c_check)
     sp.add_parser("restore").set_defaults(f=c_restore)
     sp.add_parser("status").set_defaults(f=c_status)
+    sp.add_parser("preview").set_defaults(f=c_preview)
     x = sp.add_parser("unread"); x.add_argument("--next", action="store_true"); x.set_defaults(f=c_unread)
     x = sp.add_parser("sweep"); x.add_argument("--pages", type=int, default=60, help="最多扫多少屏(到列表底部会自动提前停)"); x.add_argument("--step", type=int, default=2, help="每次下滚的滚轮格数"); x.add_argument("--force", action="store_true", help="初始化时跳过空闲护栏(需用户在场同意)"); x.add_argument("--background", action="store_true", help="仅向后台微信列表投递滚轮，不移动系统鼠标"); x.set_defaults(f=c_sweep)
     x = sp.add_parser("scroll"); x.add_argument("--dir", choices=["up", "down"], required=True); x.add_argument("--n", type=int, default=3); x.set_defaults(f=c_scroll)

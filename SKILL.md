@@ -30,6 +30,7 @@ description: 用户提到微信值守/监控/盯微信/"我回来了"等相关�
 python "<skill-dir>/scripts/wxtool.py" doctor                      # 一键自检(依赖/DPI/窗口/截图/红点/配置/目录)
 python "<skill-dir>/scripts/wxtool.py" status                       # 窗口/空闲/今日交互/心跳新鲜度
 python "<skill-dir>/scripts/wxtool.py" check                        # 廉价变化检测:列表 hash + 红点(不看图)
+python "<skill-dir>/scripts/wxtool.py" preview                     # 仅后台预览，不激活、不点击
 python "<skill-dir>/scripts/wxtool.py" unread                      # 数字未读跳转和短扫，--next 单次跳转
 python "<skill-dir>/scripts/wxtool.py" shot --region list|chat|full # 单张截图,返回 offset 供点击换算
 python "<skill-dir>/scripts/wxtool.py" click --x X --y Y            # 仅允许点列表区/左侧栏
@@ -40,6 +41,8 @@ python "<skill-dir>/scripts/wxtool.py" purge                        # 清空截�
 python "<skill-dir>/scripts/wxtool.py" release                      # 每轮结束释放 orca_poll.lock / orca_sweep_pending(无论成败都要调用)
 python "<skill-dir>/scripts/watch_daemon.py" --cmd "你的调用命令 %PROMPT%"  # 可选通用调度辅助(不绑定 agent)
 ```
+
+**锁屏或前台切换失败时**，未最小化的微信自动改用后台列表预览。若 `unread` 返回 `PREVIEW_ONLY`，先逐张读列表截图，记录与用户有关的可见线索，注明“预览，正文未核实”。此分支优先于后续点击和通知规则。禁止按预览点击、响铃或执行 ACK。跳到本轮清理与重排，解锁后再核实正文。`NO_SCROLL_PROOF` 表示未证实滚动，不能据此判断没有消息。
 
 截图走 PrintWindow,被其他窗口遮挡也能截,最小化时无法截图。`check` 在电脑空闲且符合交互限制时会恢复最小化的微信窗口、尝试切到前台并验证;若 Windows 拒绝切换或用户正在操作,停止交互并保留待处理状态、稍后重试。优先执行 `wxtool.py unread`，双击左栏聊天图标循环定位数字未读，最多 12 次，附近补扫 3 屏。读完所有截图并去重，回到顶部一次不代表循环结束。免打扰群可能不参与跳转，不能声称全列表覆盖。CYCLE 或 NO_BADGE 且读图核对成功后才可继续。STALLED、LIMIT、LAYOUT_UNKNOWN 或数量不符时保留待处理并报告，勿无限重试。点击前重新截图定位，必要时 `unread --next` 跳一次获取新截图，不使用旧坐标。只有用户明确要求完整扫描才用 `sweep`。 常规处理成功后 `check --ack <pending_token> --partial` 只更新 last_scan_age_s。全量扫描确认到顶、到底、回顶且处理成功才省略 --partial。
 
@@ -52,6 +55,7 @@ while active(由你选定的调度机制唤醒,每轮结束退出):
   NO_WINDOW/MINIMIZED → 保留待处理状态并重试,持续失败记 kind=window 事件
   if state==CHANGED:
      unread → 逐张读图，核实数字角标及附近群提醒
+     PREVIEW_ONLY 或预览失败 → 仅记录线索或错误，跳至 release 和下次调度
      按配置过滤群 → 命中(未读/红点/@)的【必做】click + shot --region chat 看内容再定级
      "@我/@所有人但内容无关紧要" → noise,不记不提醒
      state --add-event 记事件(含 t/name/kind/why/summary,自带去重)

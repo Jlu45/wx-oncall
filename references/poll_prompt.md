@@ -9,6 +9,7 @@
 
 2. 到检查时间: 先 `python "<skill-dir>/scripts/wxtool.py" config --show` 读最新判读配置, 再 `python "<skill-dir>/scripts/wxtool.py" check`。
    - `check` 会在用户空闲且符合交互限制时恢复最小化窗口、切换前台并验证。若返回 `MINIMIZED`、`FOREGROUND_BLOCKED`、用户正在使用或其他恢复失败, 保留待处理标记, 稍后重试, 不要将本轮标记为已完成; 持续失败记 kind=window 事件。`NO_WINDOW` 表示找不到微信窗口, 不要假装恢复成功。
+   - **后台预览**：若 `unread` 返回 `PREVIEW_ONLY`，先逐张读列表截图，记录与用户有关的可见线索，注明“预览，正文未核实”。此分支优先于后续点击和通知规则。禁止按预览点击、响铃或执行 ACK。跳到本轮清理与重排，解锁后再核实正文。`NO_SCROLL_PROOF` 表示未证实滚动，不能据此判断没有消息。 桌面状态变化、截图无效、窗口最小化或布局无法识别时停止交互，保留待处理状态。
    - `state==CHANGED` → 优先执行 `wxtool.py unread`，双击左栏聊天图标循环定位数字未读，最多 12 次，附近补扫 3 屏。读完所有截图并去重，回到顶部一次不代表循环结束。免打扰群可能不参与跳转，不能声称全列表覆盖。CYCLE 或 NO_BADGE 且读图核对成功后才可继续。STALLED、LIMIT、LAYOUT_UNKNOWN 或数量不符时保留待处理并报告，勿无限重试。点击前重新截图定位，必要时 `unread --next` 跳一次获取新截图，不使用旧坐标。只有用户明确要求完整扫描才用 `sweep`。
      · 对每条有变化/未读的会话, 先按配置过滤群(优先级见 SKILL.md「判读配置」): ignore_groups 命中→跳过; focus_people→保留; focus_groups→保留(全记); at_groups→仅@我/@所有人时保留; 其他群按 group_policy(none→跳过 / at_only→仅@ / all→保留)。
      · 过滤后剩下且命中(未读/红点/@)的【必做】点开看内容再判断: `click` → `shot --region chat` 读最近几条具体内容 → 基于【内容】定级(urgent/important/normal/noise)并写明 why, 不要只看预览; "@所有人/@我但无关紧要"判 noise 不记不提醒; 重要的人发闲聊判 noise, 不重要的人发紧急事判 urgent。读完点"文件传输助手"等无关会话再离开。
