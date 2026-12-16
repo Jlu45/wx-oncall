@@ -26,6 +26,7 @@ EDGE_BASE = r"C:/Users/Jlu/AppData/Local/Microsoft/Edge/User Data"
 CHROME_BASE = r"C:/Users/Jlu/AppData/Local/Google/Chrome/User Data"
 FIND_URL = "https://cloud.oppo.com/pagemodule.html#/find"
 LOGIN_URL = "https://id.oppo.com/v3/popper/login"
+CLOUD_LOGIN = "https://cloud.oppo.com/login.html?callback=https%3A%2F%2Fcloud.oppo.com%2Fpagemodule.html%23%2Ffind"
 DEBUG_PORT = 9341
 COPY_REL = ["Local State", "Default/Preferences", "Default/Login Data",
             "Default/Web Data", "Default/Secure Preferences"]
@@ -106,16 +107,26 @@ def login_state(pg):
     return True, "查找页已渲染且无登录提示"
 
 
+def _ring_locator(pg):
+    for name in ["响铃并闪烁", "播放铃声", "响铃", "Play sound", "Ring"]:
+        loc = pg.get_by_role("button", name=name)
+        if not loc.count(): loc = pg.get_by_text(name, exact=True)
+        if loc.count() and loc.first.is_visible(): return loc.first
+    return None
+
+
 def find_device_button(pg, device="OPPO Find N2"):
+    """找到目标设备; 若响铃按钮尚未出现, 先点设备行展开详情再找。"""
     dev = None
     for sel in [f"text={device}", "text=Find N2", "text=我的设备"]:
         loc = pg.locator(sel)
         if loc.count() and loc.first.is_visible(): dev = loc.first; break
-    ring = None
-    for name in ["响铃并闪烁", "播放铃声", "响铃", "Play sound", "Ring"]:
-        loc = pg.get_by_role("button", name=name)
-        if not loc.count(): loc = pg.get_by_text(name, exact=True)
-        if loc.count() and loc.first.is_visible(): ring = loc.first; break
+    ring = _ring_locator(pg)
+    if ring is None and dev is not None:
+        # 设备详情收起时先点开设备行
+        dev.click()
+        pg.wait_for_timeout(3500)
+        ring = _ring_locator(pg)
     return dev, ring
 
 
@@ -139,11 +150,25 @@ def find_verify_frame(pg):
 
 
 def cmd_login(a):
+    """顶层打开 bizAppKey+callback 登录 URL 让密码管理器自动填充, 完成登录/验证并经回调进入云服务。"""
     pw, b, ctx, pg, proc = launch_browser()
     try:
-        pg.goto(LOGIN_URL, wait_until="load", timeout=30000)
+        # 1. 云登录页 -> 点“登录账号” -> 取带 bizAppKey/callback 的 iframe URL
+        pg.goto(CLOUD_LOGIN, wait_until="load", timeout=30000)
+        pg.wait_for_timeout(3500)
+        lc = pg.get_by_text("登录账号", exact=True)
+        if lc.count() and lc.first.is_visible():
+            lc.first.click()
+            pg.wait_for_timeout(3500)
+        iframe_url = None
+        for f in pg.frames:
+            if 'id.oppo.com' in f.url and 'login' in f.url:
+                iframe_url = f.url
+                break
+        target = iframe_url or LOGIN_URL
+        # 2. 顶层打开该 URL: 顶层页面密码才会自动填充(iframe 内不填充密码)
+        pg.goto(target, wait_until="load", timeout=30000)
         pg.wait_for_timeout(5000)
-        # 只在手机号与密码都已自动填充时才点登录
         tel = pg.locator('input[type="tel"]').first
         pwd = pg.locator('input[type="password"]').first
         filled = (tel.count() and pwd.count() and tel.is_visible() and pwd.is_visible()
@@ -158,13 +183,14 @@ def cmd_login(a):
                 if pg.get_by_text("同意并继续").count():
                     pg.get_by_text("同意并继续").click()
                     pg.wait_for_timeout(1500)
-        # 身份安全验证: 若提供 OPPO_ID6 环境变量则自动填入(仅存于进程环境, 不落盘)
+        # 3. 身份验证(若出现): 可用 OPPO_ID6 环境变量自动填(不落盘), 否则等本人
         id6 = os.environ.get("OPPO_ID6", "")
         vf = None
         for _ in range(20):
             pg.wait_for_timeout(1000)
             vf = find_verify_frame(pg)
-            if vf: break
+            if vf or 'cloud.oppo.com' in pg.url:
+                break
         if vf and vf.locator('input.uc-number-input-input').count():
             if len(id6) == 6 and id6.isdigit():
                 vf.locator('input.uc-number-input-input').fill(id6)
@@ -182,28 +208,20 @@ def cmd_login(a):
             print("未能自动填充, 请在打开的 Edge 窗口自行登录并完成验证, 完成后按回车。")
             try: input()
             except EOFError: pass
-        # 尝试云服务的 SSO 回调(在打开的窗口里可能一次点击即可完成)
-        try:
-            pg.goto("https://cloud.oppo.com/login.html?callback=https%3A%2F%2Fcloud.oppo.com%2Fpagemodule.html%23%2Ffind",
-                    wait_until="load", timeout=30000)
-            pg.wait_for_timeout(3500)
-            lc = pg.get_by_text("登录账号", exact=True)
-            if lc.count() and lc.first.is_visible():
-                lc.first.click()
-                pg.wait_for_timeout(4500)
-        except Exception: pass
-        if not (len(id6) == 6 and id6.isdigit()):
-            print("若尚未进入'查找设备'页, 请在窗口里完成登录/验证后按回车。")
-            try: input()
-            except EOFError: pass
-        url = pg.url
+        # 4. 等回调跳转到 cloud.oppo.com, 再进查找页核实
+        for _ in range(20):
+            if 'cloud.oppo.com' in pg.url:
+                break
+            pg.wait_for_timeout(1000)
+        url = goto_find(pg)
         ok, why = login_state(pg)
         if not ok:
-            # user may still be on id.oppo.com; open find page on same context
-            url = goto_find(pg)
-            ok, why = login_state(pg)
-        out(ok=ok, state="LOGGED_IN" if ok else "LOGIN_INCOMPLETE", why=why, url=url[:120],
-            tip="会话已保存在 ring_profile, 值守后续可直接复用" if ok else "未完成登录, 会话未保存")
+            out(ok=False, state="LOGIN_INCOMPLETE", why=why, url=url[:120],
+                tip="未完成登录; 可在窗口里手动完成后重新运行 --check")
+        dev, ring = find_device_button(pg, a.device)
+        out(ok=True, state="LOGGED_IN", why=why, url=url[:120],
+            device_found=bool(dev), ring_button_found=bool(ring),
+            tip="会话已保存在 ring_profile, 值守后续可直接复用")
     finally:
         close_browser(pw, b, proc)
 
