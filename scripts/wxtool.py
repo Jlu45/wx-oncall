@@ -631,6 +631,40 @@ def c_click(a):
     user32.mouse_event(0x0002, 0, 0, 0, 0); time.sleep(random.uniform(0.05, 0.12)); user32.mouse_event(0x0004, 0, 0, 0, 0)
     commit(s); out(clicked=[a.x, a.y], tip="点击后请 shot 查看聊天内容; 看完请点'文件传输助手'或其他无关会话以避免长期停留在导师会话")
 
+def post_click(h, x, y):
+    """不抢前台的合成点击(WM_LBUTTONDOWN/UP), 锁屏下可打开会话。
+
+    微信 4.x 是单一 HWND, PrintWindow 能读正文, PostMessage 鼠标消息能触发列表项点击;
+    实测锁屏下可打开会话并把正文渲染出来。坐标用客户区相对值。
+    """
+    if win32gui.IsIconic(h):
+        out(ok=False, state="MINIMIZED", error="微信最小化, 无法点击")
+    if win32gui.GetForegroundWindow() == h:
+        out(ok=False, state="FOREGROUND", error="微信已在前台, 请用普通 click")
+    lp = (y << 16) | (x & 0xffff)
+    win32gui.PostMessage(h, win32con.WM_LBUTTONDOWN, 0x0001, lp)
+    time.sleep(random.uniform(0.04, 0.10))
+    win32gui.PostMessage(h, win32con.WM_LBUTTONUP, 0, lp)
+    time.sleep(0.5)
+
+def c_click_bg(a):
+    """后台点击: 仅允许会话列表区/左侧栏, 锁屏也能用。坐标窗口相对。"""
+    h = need_window(allow_min=True)
+    desktop = desktop_state()
+    if win32gui.IsIconic(h):
+        if desktop == "locked":
+            restore_background(h)
+        elif desktop == "unlocked":
+            restore_minimized(h)
+    img = grab(h)
+    if not (in_box(a.x, a.y, box(img, "list")) or in_box(a.x, a.y, box(img, "sidebar"))):
+        out(ok=False, error="拒绝: 只允许点击会话列表区或左侧栏; 聊天区/输入框禁止点击")
+    s = guard_interact()
+    post_click(h, a.x, a.y)
+    commit(s)
+    out(ok=True, clicked=[a.x, a.y], desktop=desktop,
+        tip="后台点击已发出; 用 shot --region chat 读正文。看完点'文件传输助手'等无关会话再离开")
+
 _stop = threading.Event()
 def c_alarm(a):
     ack = os.path.join(D, "ack")
@@ -836,6 +870,7 @@ def build_parser():
     x = sp.add_parser("sweep"); x.add_argument("--pages", type=int, default=60, help="最多扫多少屏(到列表底部会自动提前停)"); x.add_argument("--step", type=int, default=2, help="每次下滚的滚轮格数"); x.add_argument("--force", action="store_true", help="初始化时跳过空闲护栏(需用户在场同意)"); x.add_argument("--background", action="store_true", help="仅向后台微信列表投递滚轮，不移动系统鼠标"); x.set_defaults(f=c_sweep)
     x = sp.add_parser("scroll"); x.add_argument("--dir", choices=["up", "down"], required=True); x.add_argument("--n", type=int, default=3); x.set_defaults(f=c_scroll)
     x = sp.add_parser("click"); x.add_argument("--x", type=int, required=True); x.add_argument("--y", type=int, required=True); x.set_defaults(f=c_click)
+    x = sp.add_parser("click-bg"); x.add_argument("--x", type=int, required=True); x.add_argument("--y", type=int, required=True); x.set_defaults(f=c_click_bg)
     x = sp.add_parser("alarm"); x.add_argument("--msg", default="微信有情况"); x.add_argument("--seconds", type=int, default=300); x.set_defaults(f=c_alarm)
     x = sp.add_parser("sleep"); x.add_argument("--min", type=float, default=30); x.add_argument("--max", type=float, default=75); x.set_defaults(f=c_sleep)
     x = sp.add_parser("config"); x.add_argument("--show", action="store_true"); x.add_argument("--add", nargs=2, metavar=("KEY", "VAL")); x.add_argument("--remove", nargs=2, metavar=("KEY", "VAL")); x.add_argument("--policy", choices=["at_only", "all", "none"]); x.add_argument("--notes"); x.set_defaults(f=c_config)

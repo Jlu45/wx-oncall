@@ -173,6 +173,44 @@ class TestRestore(UnlockedCase):
         self.assertEqual(result.exception.code, 1)
 
 
+class TestBackgroundClick(unittest.TestCase):
+    @patch.object(wx.time, "sleep")
+    @patch.object(wx.win32gui, "PostMessage")
+    @patch.object(wx.win32gui, "GetForegroundWindow", return_value=999999)
+    @patch.object(wx.win32gui, "IsIconic", return_value=False)
+    def test_post_click_sends_down_up_on_locked_background(self, iconic, foreground, post, sleep):
+        wx.post_click(123, 200, 430)
+        msgs = [call.args[1] for call in post.call_args_list]
+        self.assertEqual(msgs, [wx.win32con.WM_LBUTTONDOWN, wx.win32con.WM_LBUTTONUP])
+
+    @patch.object(wx, "post_click")
+    @patch.object(wx, "guard_interact", return_value={"count": 0, "last": 0, "day": __import__("datetime").date.today().isoformat()})
+    @patch.object(wx, "grab")
+    @patch.object(wx, "find_hwnd", return_value=123)
+    @patch.object(wx.win32gui, "IsIconic", return_value=False)
+    @patch.object(wx, "desktop_state", return_value="locked")
+    def test_click_bg_allows_list_and_clicks(self, desktop, iconic, find, grab, guard, click):
+        img = Image.new("RGB", (500, 300), "white")
+        grab.return_value = img
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit):
+            wx.c_click_bg(SimpleNamespace(x=150, y=120))
+        click.assert_called_once_with(123, 150, 120)
+
+    @patch.object(wx, "post_click")
+    @patch.object(wx, "guard_interact", return_value={})
+    @patch.object(wx, "grab")
+    @patch.object(wx, "find_hwnd", return_value=123)
+    @patch.object(wx.win32gui, "IsIconic", return_value=False)
+    @patch.object(wx, "desktop_state", return_value="locked")
+    def test_click_bg_rejects_chat_area(self, desktop, iconic, find, grab, guard, click):
+        grab.return_value = Image.new("RGB", (500, 300), "white")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit):
+            wx.c_click_bg(SimpleNamespace(x=400, y=200))  # x>=385 list_box right edge -> chat area
+        click.assert_not_called()
+
+
 class TestBackgroundRestoreOnLock(unittest.TestCase):
     @patch.object(wx, "focus")
     @patch.object(wx, "require_unlocked")

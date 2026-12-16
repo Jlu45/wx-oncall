@@ -33,7 +33,9 @@ python "<skill-dir>/scripts/wxtool.py" check                        # 廉价变�
 python "<skill-dir>/scripts/wxtool.py" preview                     # 仅后台预览，不激活、不点击
 python "<skill-dir>/scripts/wxtool.py" unread                      # 数字未读跳转和短扫，--next 单次跳转
 python "<skill-dir>/scripts/wxtool.py" shot --region list|chat|full # 单张截图,返回 offset 供点击换算
-python "<skill-dir>/scripts/wxtool.py" click --x X --y Y            # 仅允许点列表区/左侧栏
+python "<skill-dir>/scripts/wxtool.py" click --x X --y Y            # 仅允许点列表区/左侧栏(需前台)
+python "<skill-dir>/scripts/wxtool.py" click-bg --x X --y Y         # 后台合成点击, 锁屏可打开会话读正文(仅列表区/左侧栏)
+python "<skill-dir>/scripts/ring_oppo.py" --check|--login|--ring    # 外置浏览器云服务响铃: 检查登录/本人登录一次/点响铃
 python "<skill-dir>/scripts/wxtool.py" config --show|--add KEY VAL|--remove KEY VAL|--policy none|at_only|all
 python "<skill-dir>/scripts/wxtool.py" state --show|--init|--stop|--beat|--job-id ID|--next-due N|--add-event JSON
 python "<skill-dir>/scripts/wxtool.py" calibrate                    # 窗口布局校准(生成 wxtool_config.json + verify_shot)
@@ -42,7 +44,7 @@ python "<skill-dir>/scripts/wxtool.py" release                      # 每轮结�
 python "<skill-dir>/scripts/watch_daemon.py" --cmd "你的调用命令 %PROMPT%"  # 可选通用调度辅助(不绑定 agent)
 ```
 
-**锁屏或前台切换失败时**，未最小化的微信自动改用后台列表预览。若 `unread` 返回 `PREVIEW_ONLY`，先逐张读列表截图，记录与用户有关的可见线索，注明“预览，正文未核实”。此分支优先于后续点击和通知规则。禁止按预览点击、响铃或执行 ACK。跳到本轮清理与重排，解锁后再核实正文。`NO_SCROLL_PROOF` 表示未证实滚动，不能据此判断没有消息。
+**锁屏或前台切换失败时**：`check`/`preview`/`unread` 会在锁屏下后台还原最小化窗口(不抢前台),走列表预览。若 `unread` 返回 `PREVIEW_ONLY`，先逐张读列表截图。实测锁屏下还可用 `click-bg --x X --y Y` 以 PostMessage 合成点击打开会话(坐标窗口相对,仅列表区/左侧栏),再用 `shot --region chat` 读正文——**锁屏下也能核实正文并按规则定级**。读图后对命中会话做与解锁时相同的过滤、点开、定级、记事件、urgent 响铃;看完用 `click-bg` 点“文件传输助手”等无关会话离开。只有正文已核实才可响铃;若点击后读不到正文或 `NO_SCROLL_PROOF`,只记录可见线索、注明“正文未核实”,不响铃不 ACK。`NO_SCROLL_PROOF` 表示未证实滚动，不能据此判断没有消息。所有操作仍受空闲≥45s、每日上限、最小间隔约束。
 
 截图走 PrintWindow,被其他窗口遮挡也能截,最小化时无法截图。`check` 在电脑空闲且符合交互限制时会恢复最小化的微信窗口、尝试切到前台并验证;若 Windows 拒绝切换或用户正在操作,停止交互并保留待处理状态、稍后重试。优先执行 `wxtool.py unread`，双击左栏聊天图标循环定位数字未读，最多 12 次，附近补扫 3 屏。读完所有截图并去重，回到顶部一次不代表循环结束。免打扰群可能不参与跳转，不能声称全列表覆盖。CYCLE 或 NO_BADGE 且读图核对成功后才可继续。STALLED、LIMIT、LAYOUT_UNKNOWN 或数量不符时保留待处理并报告，勿无限重试。点击前重新截图定位，必要时 `unread --next` 跳一次获取新截图，不使用旧坐标。只有用户明确要求完整扫描才用 `sweep`。 常规处理成功后 `check --ack <pending_token> --partial` 只更新 last_scan_age_s。全量扫描确认到顶、到底、回顶且处理成功才省略 --partial。
 
