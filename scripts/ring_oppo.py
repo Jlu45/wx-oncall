@@ -153,6 +153,12 @@ def cmd_login(a):
     """顶层打开 bizAppKey+callback 登录 URL 让密码管理器自动填充, 完成登录/验证并经回调进入云服务。"""
     pw, b, ctx, pg, proc = launch_browser()
     try:
+        # 0. 已登录则直接返回
+        goto_find(pg)
+        ok0, why0 = login_state(pg)
+        if ok0:
+            out(ok=True, state="ALREADY_LOGGED_IN", why=why0,
+                tip="会话已保存在 ring_profile, 可直接 --check/--ring")
         # 1. 云登录页 -> 点“登录账号” -> 取带 bizAppKey/callback 的 iframe URL
         pg.goto(CLOUD_LOGIN, wait_until="load", timeout=30000)
         pg.wait_for_timeout(3500)
@@ -239,6 +245,17 @@ def cmd_ring(a):
             out(ok=False, state="NO_RING_BUTTON", why="未语义定位到响铃按钮, 停止",
                 tip="页面可能改版或设备不在线, 不盲点坐标")
         ring.click()
+        pg.wait_for_timeout(2000)
+        # 若出现二次确认弹窗(如"确定/确认"按钮)则确认一次
+        try:
+            for cname in ("确定", "确认", "仍要响铃", "立即响铃"):
+                cb = pg.get_by_role("button", name=cname)
+                if cb.count() and cb.first.is_visible():
+                    cb.first.click()
+                    pg.wait_for_timeout(1500)
+                    break
+        except Exception:
+            pass
         pg.wait_for_timeout(2500)
         body = ""
         try: body = pg.locator("body").inner_text()
