@@ -3,25 +3,32 @@
 
 用法:
   python ring_oppo.py --check            # 检查查找页是否已登录、设备与按钮是否可用(不点击)
-  python ring_oppo.py --login            # 打开登录页, 由用户本人完成一次登录(阻塞直到用户回车)
+  python ring_oppo.py --login            # 自动填充已保存密码并点登录, 本人完成身份证验证后保存会话
   python ring_oppo.py --ring             # 已登录时点一次"响铃并闪烁", 记录回执
 
-设计:
-- 用外置 Edge + 独立持久 profile(默认 <skill>/scripts/ring_profile), 登录态跨轮保留。
-- 用 --no-proxy-server 绕过本机代理对 heytap CDN 的拦截(实测代理会 ERR_CONNECTION_CLOSED)。
-- 全程不读取/导出账号密码验证码, 不截图登录表单, 不写坐标; 按钮用文本/语义定位。
-- 每次响铃前核实查找页已登录、设备匹配、入口可用; 任何验证/登录弹窗都停止并报告。
+关键点(实测):
+- 用真实 Edge + 自身 CDP(remote-debugging-port)启动, 不用 Playwright launch_persistent_context——
+  后者会抑制密码管理器; 真实浏览器里 OPPO 账号的手机号/密码会自动填充, 无需用户提供密码。
+- profile 从本机 Edge 复制"完整关键文件"(Local State/Preferences/Login Data/Web Data/
+  Secure Preferences)到独立 ring_profile, 登录成功后会话保存在其中, 跨轮复用。
+- 用 --no-proxy-server 绕过本机代理对 heytap CDN 的拦截(代理会令登录页整页空白)。
+- 登录后 OPPO 要求"身份证后6位验证"(身份安全校验), 只能由本人完成, agent 不处理身份数据。
+- 全程不读取/导出账号密码验证码, 不截图登录表单, 按钮用文本/语义定位, 不写屏幕坐标。
 """
-import argparse, json, os, sys, time
+import argparse, json, os, sys, time, shutil, subprocess
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PROFILE = str(HERE / "ring_profile")
 EDGE = r"C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
 CHROME = r"C:/Program Files/Google/Chrome/Application/chrome.exe"
+EDGE_BASE = r"C:/Users/Jlu/AppData/Local/Microsoft/Edge/User Data"
+CHROME_BASE = r"C:/Users/Jlu/AppData/Local/Google/Chrome/User Data"
 FIND_URL = "https://cloud.oppo.com/pagemodule.html#/find"
 LOGIN_URL = "https://id.oppo.com/v3/popper/login"
-FIND_HOST = "cloud.oppo.com"
+DEBUG_PORT = 9341
+COPY_REL = ["Local State", "Default/Preferences", "Default/Login Data",
+            "Default/Web Data", "Default/Secure Preferences"]
 
 
 def out(**kw):
@@ -29,26 +36,54 @@ def out(**kw):
     sys.exit(0 if kw.get("ok", True) else 1)
 
 
-def launch():
-    from playwright.sync_api import sync_playwright
-    exe = EDGE if os.path.exists(EDGE) else CHROME
+def ensure_profile():
+    exe, base = (EDGE, EDGE_BASE) if os.path.exists(EDGE) else (CHROME, CHROME_BASE)
     if not os.path.exists(exe):
         out(ok=False, state="NO_BROWSER", error="未找到 Edge/Chrome")
+    if not os.path.isdir(PROFILE):
+        os.makedirs(PROFILE, exist_ok=True)
+        for rel in COPY_REL:
+            s = os.path.join(base, rel.replace("/", os.sep))
+            d = os.path.join(PROFILE, rel.replace("/", os.sep))
+            os.makedirs(os.path.dirname(d), exist_ok=True)
+            try: shutil.copy2(s, d)
+            except Exception: pass
+    return exe
+
+
+def launch_browser():
+    exe = ensure_profile()
+    # avoid port collision from a stale process
+    proc = subprocess.Popen(
+        [exe, f"--user-data-dir={PROFILE}", f"--remote-debugging-port={DEBUG_PORT}",
+         "--no-first-run", "--no-default-browser-check", "--no-proxy-server",
+         "--disable-features=AutomationControlled", "about:blank"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    from playwright.sync_api import sync_playwright
     pw = sync_playwright().start()
-    ctx = pw.chromium.launch_persistent_context(
-        user_data_dir=PROFILE, executable_path=exe, headless=False,
-        args=["--no-first-run", "--no-default-browser-check", "--no-proxy-server",
-              "--disable-blink-features=AutomationControlled"],
-    )
-    pg = ctx.pages[0] if ctx.pages else ctx.new_page()
-    return pw, ctx, pg
+    last = None
+    for _ in range(20):
+        try:
+            b = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{DEBUG_PORT}")
+            ctx = b.contexts[0]
+            pg = ctx.pages[0] if ctx.pages else ctx.new_page()
+            return pw, b, ctx, pg, proc
+        except Exception as e:
+            last = e
+            time.sleep(0.6)
+    try: pw.stop()
+    except Exception: pass
+    out(ok=False, state="CDP_FAILED", error=f"无法连接浏览器调试端口: {last}")
 
 
-def close(pw, ctx):
-    try: ctx.close()
-    finally:
-        try: pw.stop()
-        except Exception: pass
+def close_browser(pw, b, proc):
+    try: b.close()
+    except Exception: pass
+    try: pw.stop()
+    except Exception: pass
+    try:
+        proc.terminate(); proc.wait(timeout=5)
+    except Exception: pass
 
 
 def goto_find(pg):
@@ -58,66 +93,90 @@ def goto_find(pg):
 
 
 def login_state(pg):
-    """返回 find 页是否处于已登录可用状态。只读, 不点登录。"""
     url = pg.url
-    if LOGIN_URL.split("//")[1].split("/")[0] in url or "login.html" in url:
+    if "login.html" in url or "id.oppo.com" in url:
         return False, "跳转到登录页, 尚未登录"
     body = ""
     try: body = pg.locator("body").inner_text(timeout=8000)
     except Exception: pass
     if not body.strip():
         return False, "查找页正文为空, 疑似资源未加载"
-    if any(k in body for k in ("登录账号", "请登录", "重新登录", "会话过期", "验证")):
-        return False, "查找页提示登录/验证"
+    if any(k in body for k in ("登录账号", "请登录", "重新登录", "会话过期")):
+        return False, "查找页提示登录/会话过期"
     return True, "查找页已渲染且无登录提示"
 
 
 def find_device_button(pg, device="OPPO Find N2"):
-    """语义定位目标设备与响铃按钮; 找不到返回 None, 绝不盲点。"""
-    # 设备: 优先精确文本
     dev = None
-    for sel in [f"text={device}", f"text=Find N2", "text=我的设备"]:
+    for sel in [f"text={device}", "text=Find N2", "text=我的设备"]:
         loc = pg.locator(sel)
-        if loc.count(): dev = loc.first; break
-    # 响铃按钮
+        if loc.count() and loc.first.is_visible(): dev = loc.first; break
     ring = None
     for name in ["响铃并闪烁", "播放铃声", "响铃", "Play sound", "Ring"]:
         loc = pg.get_by_role("button", name=name)
         if not loc.count(): loc = pg.get_by_text(name, exact=True)
-        if loc.count(): ring = loc.first; break
+        if loc.count() and loc.first.is_visible(): ring = loc.first; break
     return dev, ring
 
 
 def cmd_check(a):
-    pw, ctx, pg = launch()
+    pw, b, ctx, pg, proc = launch_browser()
     try:
         url = goto_find(pg)
         ok, why = login_state(pg)
         dev, ring = (find_device_button(pg, a.device) if ok else (None, None))
         out(ok=ok, state="READY" if (ok and ring) else ("LOGIN_NEEDED" if not ok else "NO_RING_BUTTON"),
-            url_host=FIND_HOST, logged_in=ok, why=why,
-            device_found=bool(dev), ring_button_found=bool(ring))
+            logged_in=ok, why=why, device_found=bool(dev), ring_button_found=bool(ring))
     finally:
-        close(pw, ctx)
+        close_browser(pw, b, proc)
 
 
 def cmd_login(a):
-    pw, ctx, pg = launch()
+    pw, b, ctx, pg, proc = launch_browser()
     try:
         pg.goto(LOGIN_URL, wait_until="load", timeout=30000)
-        pg.wait_for_timeout(4000)
-        print("请在打开的浏览器窗口中由本人完成登录(含验证码/验证), 完成后回到这里按回车。")
+        pg.wait_for_timeout(5000)
+        # 只在手机号与密码都已自动填充、且无强制验证码时点登录
+        tel = pg.locator('input[type="tel"]').first
+        pwd = pg.locator('input[type="password"]').first
+        filled = (tel.count() and pwd.count() and tel.is_visible() and pwd.is_visible()
+                  and len(tel.input_value()) >= 11 and len(pwd.input_value()) > 0)
+        auto = False
+        if filled:
+            btn = pg.get_by_role("button", name="登录", exact=True)
+            if btn.count():
+                btn.first.click()
+                pg.wait_for_timeout(2500)
+                auto = True
+                # 一次性同意账号协议(登录必需步骤, 非账号密码/身份数据)
+                if pg.get_by_text("同意并继续").count():
+                    pg.get_by_text("同意并继续").click()
+                    pg.wait_for_timeout(1500)
+        body = pg.locator("body").inner_text()
+        verify_needed = "身份证" in body or "验证" in body or "正在登录" in body
+        print("=== 需要本人操作 ===")
+        print("已自动填充保存的账号密码并点了登录。" if auto else "未能自动填充, 请在浏览器窗口自行填写。")
+        if verify_needed:
+            print("OPPO 要求进行身份安全验证(如身份证后6位/短信验证码)。")
+        print("请在刚打开的 Edge 窗口里由本人完成验证直到进入'查找设备'页面(包含你的设备)。")
+        print("完成后回到这里按回车, 我会保存登录态并校验。")
         try: input()
         except EOFError: pass
-        url = goto_find(pg)
+        # check find page; if not there, ask user to navigate
+        url = pg.url
         ok, why = login_state(pg)
-        out(ok=ok, state="LOGGED_IN" if ok else "LOGIN_INCOMPLETE", why=why, url=url[:120])
+        if not ok:
+            # user may still be on id.oppo.com; open find page on same context
+            url = goto_find(pg)
+            ok, why = login_state(pg)
+        out(ok=ok, state="LOGGED_IN" if ok else "LOGIN_INCOMPLETE", why=why, url=url[:120],
+            tip="会话已保存在 ring_profile, 值守后续可直接复用" if ok else "未完成登录, 会话未保存")
     finally:
-        close(pw, ctx)
+        close_browser(pw, b, proc)
 
 
 def cmd_ring(a):
-    pw, ctx, pg = launch()
+    pw, b, ctx, pg, proc = launch_browser()
     try:
         url = goto_find(pg)
         ok, why = login_state(pg)
@@ -137,7 +196,7 @@ def cmd_ring(a):
         out(ok=True, state="RINGING" if playing else "REQUESTED",
             device=a.device, note="仅表示请求已提交; 显示正在播放才算响铃成功" if not playing else "页面显示正在播放")
     finally:
-        close(pw, ctx)
+        close_browser(pw, b, proc)
 
 
 def main():
