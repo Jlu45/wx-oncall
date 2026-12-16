@@ -131,12 +131,19 @@ def cmd_check(a):
         close_browser(pw, b, proc)
 
 
+def find_verify_frame(pg):
+    for f in pg.frames:
+        if 'identify-engine' in f.url or 'verify/suffix' in f.url:
+            return f
+    return None
+
+
 def cmd_login(a):
     pw, b, ctx, pg, proc = launch_browser()
     try:
         pg.goto(LOGIN_URL, wait_until="load", timeout=30000)
         pg.wait_for_timeout(5000)
-        # 只在手机号与密码都已自动填充、且无强制验证码时点登录
+        # 只在手机号与密码都已自动填充时才点登录
         tel = pg.locator('input[type="tel"]').first
         pwd = pg.locator('input[type="password"]').first
         filled = (tel.count() and pwd.count() and tel.is_visible() and pwd.is_visible()
@@ -148,21 +155,47 @@ def cmd_login(a):
                 btn.first.click()
                 pg.wait_for_timeout(2500)
                 auto = True
-                # 一次性同意账号协议(登录必需步骤, 非账号密码/身份数据)
                 if pg.get_by_text("同意并继续").count():
                     pg.get_by_text("同意并继续").click()
                     pg.wait_for_timeout(1500)
-        body = pg.locator("body").inner_text()
-        verify_needed = "身份证" in body or "验证" in body or "正在登录" in body
-        print("=== 需要本人操作 ===")
-        print("已自动填充保存的账号密码并点了登录。" if auto else "未能自动填充, 请在浏览器窗口自行填写。")
-        if verify_needed:
-            print("OPPO 要求进行身份安全验证(如身份证后6位/短信验证码)。")
-        print("请在刚打开的 Edge 窗口里由本人完成验证直到进入'查找设备'页面(包含你的设备)。")
-        print("完成后回到这里按回车, 我会保存登录态并校验。")
-        try: input()
-        except EOFError: pass
-        # check find page; if not there, ask user to navigate
+        # 身份安全验证: 若提供 OPPO_ID6 环境变量则自动填入(仅存于进程环境, 不落盘)
+        id6 = os.environ.get("OPPO_ID6", "")
+        vf = None
+        for _ in range(20):
+            pg.wait_for_timeout(1000)
+            vf = find_verify_frame(pg)
+            if vf: break
+        if vf and vf.locator('input.uc-number-input-input').count():
+            if len(id6) == 6 and id6.isdigit():
+                vf.locator('input.uc-number-input-input').fill(id6)
+                vf.get_by_role("button", name="开始验证").click()
+                print("已用环境变量提供的身份证后6位完成验证(不落盘)")
+                pg.wait_for_timeout(9000)
+            else:
+                print("=== 需要本人操作 ===")
+                print("OPPO 要求身份证后6位验证。请在打开的 Edge 窗口输入并点'开始验证'。")
+                print("完成后回到这里按回车。")
+                try: input()
+                except EOFError: pass
+        elif not auto:
+            print("=== 需要本人操作 ===")
+            print("未能自动填充, 请在打开的 Edge 窗口自行登录并完成验证, 完成后按回车。")
+            try: input()
+            except EOFError: pass
+        # 尝试云服务的 SSO 回调(在打开的窗口里可能一次点击即可完成)
+        try:
+            pg.goto("https://cloud.oppo.com/login.html?callback=https%3A%2F%2Fcloud.oppo.com%2Fpagemodule.html%23%2Ffind",
+                    wait_until="load", timeout=30000)
+            pg.wait_for_timeout(3500)
+            lc = pg.get_by_text("登录账号", exact=True)
+            if lc.count() and lc.first.is_visible():
+                lc.first.click()
+                pg.wait_for_timeout(4500)
+        except Exception: pass
+        if not (len(id6) == 6 and id6.isdigit()):
+            print("若尚未进入'查找设备'页, 请在窗口里完成登录/验证后按回车。")
+            try: input()
+            except EOFError: pass
         url = pg.url
         ok, why = login_state(pg)
         if not ok:
