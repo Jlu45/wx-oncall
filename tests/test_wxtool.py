@@ -172,6 +172,52 @@ class TestRestore(UnlockedCase):
             wx.restore_minimized(123)
         self.assertEqual(result.exception.code, 1)
 
+
+class TestBackgroundRestoreOnLock(unittest.TestCase):
+    @patch.object(wx, "focus")
+    @patch.object(wx, "require_unlocked")
+    @patch.object(wx.time, "sleep")
+    @patch.object(wx, "guard_interact")
+    @patch.object(wx, "idle_seconds", return_value=600)
+    @patch.object(wx.win32gui, "ShowWindow")
+    @patch.object(wx.win32gui, "IsIconic", side_effect=[True, False])
+    def test_restores_in_background_without_foreground(self, iconic, show, idle, guard, sleep, require, focus):
+        self.assertTrue(wx.restore_background(123))
+        show.assert_called_once_with(123, wx.win32con.SW_RESTORE)
+        guard.assert_called_once()
+        require.assert_not_called()
+        focus.assert_not_called()
+
+    @patch.object(wx, "restore_background", return_value=True)
+    @patch.object(wx, "restore_minimized")
+    @patch.object(wx, "badges", return_value=[])
+    @patch.object(wx, "grab")
+    @patch.object(wx, "find_hwnd", return_value=123)
+    @patch.object(wx.win32gui, "IsIconic", return_value=True)
+    @patch.object(wx, "desktop_state", return_value="locked")
+    @patch.object(wx, "load", side_effect=lambda: {})
+    @patch.object(wx, "save")
+    def test_check_background_restores_when_locked_and_minimized(self, save, load, desktop, iconic, find, grab, badges, rm, rbg):
+        img = Image.new("RGB", (500, 300), "white")
+        grab.return_value = img
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit):
+            wx.c_check(SimpleNamespace(ack=None))
+        rbg.assert_called_once_with(123)
+        rm.assert_not_called()
+        self.assertIn("CHANGED", buf.getvalue())
+
+    @patch.object(wx, "restore_background", return_value=True)
+    @patch.object(wx, "preview_list")
+    @patch.object(wx, "guard_interact", return_value={})
+    @patch.object(wx, "find_hwnd", return_value=123)
+    @patch.object(wx.win32gui, "IsIconic", return_value=True)
+    @patch.object(wx, "desktop_state", return_value="locked")
+    def test_preview_background_restores_when_locked_and_minimized(self, desktop, iconic, find, guard, preview, rbg):
+        wx.c_preview(SimpleNamespace())
+        rbg.assert_called_once_with(123)
+        preview.assert_called_once()
+
     @patch.object(wx.time, "sleep")
     @patch.object(wx.win32gui, "GetForegroundWindow", return_value=999)
     @patch.object(wx.win32gui, "SetForegroundWindow")

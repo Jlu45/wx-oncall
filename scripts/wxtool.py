@@ -268,6 +268,28 @@ def restore_minimized(h):
         out(ok=False, state="MINIMIZED", error=f"微信窗口恢复失败: {e}")
     return True
 
+def restore_background(h):
+    """锁屏下后台恢复最小化窗口, 不抢前台。
+
+    ShowWindow(SW_RESTORE) 不需要 SetForegroundWindow, 锁屏时也能把窗口从
+    最小化状态还原; 还原后 PrintWindow 截图和 PostMessage 滚轮都可用, 因此
+    锁屏预览路径不再因最小化而整体失效。仍然遵守空闲与限流约束。
+    """
+    if not win32gui.IsIconic(h):
+        return False
+    idle = idle_seconds()
+    if idle < CFG["idle_required_s"]:
+        out(ok=False, state="MINIMIZED", error="微信窗口最小化; 用户正在使用电脑, 稍后重试", idle=int(idle))
+    guard_interact()
+    try:
+        win32gui.ShowWindow(h, win32con.SW_RESTORE)
+        time.sleep(0.5)
+        if win32gui.IsIconic(h):
+            out(ok=False, state="MINIMIZED", error="锁屏下后台恢复窗口失败, 稍后重试")
+    except Exception as e:
+        out(ok=False, state="MINIMIZED", error=f"锁屏下后台恢复窗口失败: {e}")
+    return True
+
 # ---------------- 命令 ----------------
 def c_shot(a):
     h = need_window(); img = grab(h)
@@ -297,9 +319,15 @@ def c_check(a):
     h = find_hwnd()
     if not h: out(ok=False, state="NO_WINDOW", error="找不到微信窗口")
     desktop = desktop_state()
-    if desktop != "unlocked" and win32gui.IsIconic(h):
-        out(ok=False, state="MINIMIZED", desktop=desktop, error="桌面不可用，不恢复最小化窗口")
-    restored = restore_minimized(h) if desktop == "unlocked" else False
+    # 锁屏 + 最小化时后台还原窗口(不抢前台), 让 PrintWindow 和滚轮预览仍可用。
+    restored = False
+    if win32gui.IsIconic(h):
+        if desktop == "unlocked":
+            restored = restore_minimized(h)
+        elif desktop == "locked":
+            restored = restore_background(h)
+        else:
+            out(ok=False, state="MINIMIZED", desktop=desktop, error="桌面状态未知且微信最小化, 不恢复")
     img = grab(h); bd = badges(img)
     sm = img.crop(box(img, "list")).convert("L").resize((75, 150))
     arr = np.array(sm) // 24            # 量化, 抗抗锯齿抖动
@@ -448,12 +476,22 @@ def preview_list(h, s, desktop):
         tip="只读列表预览，未核实正文。不要点击、响铃或确认，解锁后复核。")
 
 def c_preview(a):
-    preview_list(need_window(), guard_interact(), desktop_state())
-
-def c_unread(a):
-    h = need_window()
+    h = need_window(allow_min=True)
     s = guard_interact()
     desktop = desktop_state()
+    if win32gui.IsIconic(h) and desktop == "locked":
+        restore_background(h)
+    preview_list(h, s, desktop)
+
+def c_unread(a):
+    h = need_window(allow_min=True)
+    s = guard_interact()
+    desktop = desktop_state()
+    if win32gui.IsIconic(h):
+        if desktop == "locked":
+            restore_background(h)
+        elif desktop == "unlocked":
+            restore_minimized(h)
     if getattr(a, "next", False):
         focus(h)
         if sidebar_state(grab(h)) != (True, True):
